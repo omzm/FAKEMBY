@@ -590,7 +590,7 @@ async function czzy(fields, ttl = 300000, opts = {}) {
       if (!data || Number(data.code) !== 1 || !Array.isArray(data.list)) throw new Error('czzy bad payload');
       if (ttl > 0) { if (cache.size > 500) cache.clear(); cache.set(key, { at: Date.now(), data }); }
       return data;
-    } catch (e) { lastErr = e; await new Promise(r => setTimeout(r, 600 * (attempt + 1))); }
+    } catch (e) { lastErr = e; if (attempt < attempts - 1) await new Promise(r => setTimeout(r, 600 * (attempt + 1))); }
   }
   throw lastErr;
 }
@@ -771,12 +771,12 @@ function tmdbStripQuality(value) {
     .replace(/\b(?:hd|bluray|blu-ray|web-?dl|hdtv|4k|2160p|1080p|720p)\b/gi, '');
 }
 function tmdbBaseTitle(value) {
-  return tmdbNormTitle(tmdbStripQuality(value).replace(/第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季部篇]/g, ''));
+  return tmdbNormTitle(tmdbStripQuality(value).replace(/第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季部篇期]/g, ''));
 }
 function tmdbSeasonOf(value) {
   const m = /第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部期]/.exec(String(value || ''));
   if (!m) return 1;
-  if (/^\d+$/.test(m[1])) return Number(m[1]);
+  if (/^\d+$/.test(m[1])) { const n = Number(m[1]); return n > 0 && n <= 100 ? n : 1; }
   const digits = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
   if (m[1] === '十') return 10;
   if (m[1].length === 1) return digits[m[1]] || 1;
@@ -1175,8 +1175,12 @@ function upsertPage(list, firstSeenMode, scanLibType) {
 const addStats = (a, b) => { a.added += b.added; a.updated += b.updated; a.unchanged += b.unchanged; a.pages = (a.pages || 0) + (b.pages || 0); return a; };
 
 function deleteMissingForLib(libType) {
+  /* 扫描期间刚更新的条目会跳到第 1 页（已扫过的位置）而没被 seen，
+     跳过 vod_time 晚于本轮扫描开始的，避免误删除连带清收藏/进度/匹配。 */
+  const startedAt = metaGet('full_scan_started_' + libType) || '';
   const gone = db.prepare(`SELECT vod_id FROM items WHERE type_id_1=?
-    AND NOT EXISTS (SELECT 1 FROM full_seen s WHERE s.lib_type=? AND s.vod_id=items.vod_id)`).all(libType, libType)
+    AND (? = '' OR vod_time IS NULL OR vod_time < ?)
+    AND NOT EXISTS (SELECT 1 FROM full_seen s WHERE s.lib_type=? AND s.vod_id=items.vod_id)`).all(libType, startedAt, startedAt, libType)
     .map(r => Number(r.vod_id));
   if (!gone.length) return 0;
   const delItem = db.prepare('DELETE FROM items WHERE vod_id=?');
@@ -1210,7 +1214,12 @@ async function syncLibFull(lib) {
   const wasActive = metaGet('full_scan_active_' + lib.type) === '1';
   // 新的一轮全量从第 1 页开始清空“本轮见过”集合；从旧版检查点续跑时无法补齐前面的 seen，跳过本次删除对账。
   const reconcile = page === 1 || wasActive;
-  if (page === 1) db.prepare('DELETE FROM full_seen WHERE lib_type=?').run(lib.type);
+  if (page === 1) {
+    db.prepare('DELETE FROM full_seen WHERE lib_type=?').run(lib.type);
+    const d = new Date(), pad = n => String(n).padStart(2, '0');
+    metaSet('full_scan_started_' + lib.type,
+      `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`);
+  }
   metaSet('full_scan_active_' + lib.type, '1');
   const t0 = Date.now();
   let sawData = false, emptySeen = false;
@@ -1502,7 +1511,10 @@ function recordPlayReport(uid, body, kind) {
   const pos = Number((body && body.PositionTicks != null) ? body.PositionTicks
     : ((body && body.PlayState || {}).PositionTicks || 0)) || 0;
   const runtime = Number(np.RunTimeTicks || (body && body.RunTimeTicks) || 0) || 0;
-  if (psid && rawId) playSessionItem.set(psid, { itemId: rawId, at: Date.now() });
+  if (psid && rawId) {
+    playSessionItem.set(psid, { itemId: rawId, at: Date.now() });
+    if (playSessionItem.size > 200) for (const [k, v] of playSessionItem) if (Date.now() - v.at > 6 * 3600000) playSessionItem.delete(k);
+  }
   let id = rawId || ((playSessionItem.get(psid) || {}).itemId || '');
   if (id.startsWith('czzy-season-')) id = 'czzy-vod-' + id.slice('czzy-season-'.length);
   if (!/^(czzy-(vod|season)-\d+|czzy-ep-\d+-\d+)$/.test(id)) return false;
@@ -1706,8 +1718,11 @@ async function nextUpItems(uid, limit) {
     if (!m) continue;
     if (!Number(d.PlaybackPositionTicks || 0) && !d.Played) continue;
     const at = Number(d.LastPlayedAt || Date.parse(d.LastPlayedDate || '') || 0);
-    const old = byVod.get(m[1]);
-    if (!old || at > old.at) byVod.set(m[1], { index: Number(m[2]), at });
+    const old = byVod.get(m[1]) || { playedIndex: -1, resumeIndex: -1, at: 0 };
+    if (d.Played) old.playedIndex = Math.max(old.playedIndex, Number(m[2]));
+    else if (Number(d.PlaybackPositionTicks || 0) > 0) old.resumeIndex = Math.max(old.resumeIndex, Number(m[2]));
+    old.at = Math.max(old.at, at);
+    byVod.set(m[1], old);
   }
   const items = [];
   for (const [vodId, info] of [...byVod.entries()].sort((a, b) => b[1].at - a[1].at)) {
@@ -1715,7 +1730,7 @@ async function nextUpItems(uid, limit) {
     try {
       const vod = await vodDetailById(vodId);
       const eps = episodesOf(vod);
-      const nextEp = eps[info.index + 1];
+      const nextEp = eps[Math.max(info.playedIndex + 1, info.resumeIndex)];
       if (nextEp) items.push(episodeItem(vod, nextEp, uid, seriesInfoForVod(vod)));
     } catch {}
   }
