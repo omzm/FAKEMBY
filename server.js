@@ -31,6 +31,20 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const updater = require('./updater.js');
 
+/* 面板运行日志：环形缓冲最近 500 行（请求/同步/TMDB/报错） */
+const LOG_BUF = [];
+for (const level of ['log', 'error', 'warn']) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) => {
+    try {
+      const text = args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ');
+      LOG_BUF.push({ at: Date.now(), level, text: text.slice(0, 500) });
+      if (LOG_BUF.length > 500) LOG_BUF.splice(0, LOG_BUF.length - 500);
+    } catch {}
+    orig(...args);
+  };
+}
+
 const PORT = Number(process.env.PORT || 8096);
 const HOST = process.env.HOST || '0.0.0.0';
 const PANEL_PASSWORD = process.env.PANEL_PASSWORD || '';
@@ -2738,17 +2752,35 @@ async function main(){
   (users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有 Emby 账号，在下面创建一个</div>')+'</section>'+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.plus+'</span><div><h2>新建账号</h2><p class="card-sub">创建后即可在播放器登录</p></div></div></div>'+
   '<form class="form-grid" onsubmit="addUser(event)"><label class="field"><span>用户名</span><input id="nu" autocomplete="username" placeholder="例如：family" required></label><label class="field"><span>密码</span><input id="np" type="password" autocomplete="new-password" placeholder="至少 6 位" minlength="6" required></label><button class="btn" id="addUserBtn" type="submit">创建账号</button></form><p class="form-msg err" id="uerr"></p></section>'+
+  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>运行日志</h2><p class="card-sub">最近请求、同步与报错，每 5 秒自动刷新</p></div></div><button class="ghost sm" type="button" onclick="loadLogs()">刷新</button></div>'+
+  '<div class="upd-log" id="logBox" style="max-height:260px;margin-top:14px">加载中…</div></section>'+
   '<footer class="foot"><span>FAKEMBY · 本地媒体库</span><button class="link-btn" type="button" onclick="logout()">退出面板</button></footer></main>'+
   '<div class="modal-mask" id="modalMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><h3 id="modalTitle"></h3><p id="modalDesc"></p><label class="field" id="modalField" hidden><span id="modalLabel">新密码</span><input id="modalInput" type="password" autocomplete="new-password" placeholder="至少 6 位"></label><p class="form-msg err" id="modalErr"></p><div class="modal-actions"><button class="ghost" id="modalCancel" type="button">取消</button><button class="btn" id="modalOk" type="button">确认</button></div></div></div>'+
   '<div class="modal-mask" id="devicesMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="devicesTitle" style="width:min(100%,460px)"><h3 id="devicesTitle">登录设备</h3><div id="devicesBody" style="margin-top:10px"></div></div></div>'+
   '<div class="toast" id="toast"></div>';
   bindUserActions();
+  loadLogs();
   updState=st.update||{};renderUpdateCard(updState);
   var updPending=false;try{updPending=localStorage.getItem('fakemby_update_pending')==='1';}catch(e){}
   if(updState.running||updPending)ensureUpdatePoll();else autoCheckUpdate();
   if(tmdbSearched)renderTmdbResults(tmdbResults);
 }
 document.addEventListener('click',function(e){var dm=document.getElementById('devicesMask');if(dm&&e.target===dm)dm.hidden=true;});
+var logTimer=null;
+async function loadLogs(){
+  var box=document.getElementById('logBox');if(!box)return;
+  try{
+    var d=await api('/panel/api/logs');
+    var lines=(d.items||[]).map(function(it){
+      var t=new Date(it.at);var p=function(n){return String(n).padStart(2,'0');};
+      return p(t.getHours())+':'+p(t.getMinutes())+':'+p(t.getSeconds())+' '+it.text;
+    });
+    box.textContent=lines.length?lines.join('\n'):'暂无日志';
+    box.scrollTop=box.scrollHeight;
+  }catch(e){box.textContent='日志加载失败：'+e.message;}
+  clearTimeout(logTimer);
+  logTimer=setTimeout(function(){if(!document.hidden)loadLogs();},5000);
+}
 function bindUserActions(){
   document.querySelectorAll('.js-devices').forEach(function(btn){btn.addEventListener('click',function(){openDevices(btn.dataset.id,btn.dataset.name);});});
   document.querySelectorAll('.js-reset').forEach(function(btn){btn.addEventListener('click',function(){resetPw(btn.dataset.id,btn.dataset.name);});});
@@ -2880,6 +2912,9 @@ async function handlePanel(req, res, path, method) {
       update: updater.publicSnapshot(DATA_DIR, SERVER_VERSION),
       users: listUsers().map(u => ({ id: u.id, username: u.username, created_at: u.created_at,
         sessions: sessCount.get(u.id) || 0 })) });
+  }
+  if (path === '/panel/api/logs' && method === 'GET') {
+    return send(res, 200, { items: LOG_BUF.slice(-300) });
   }
   if (path === '/panel/api/version' && method === 'GET') {
     const check = new URL(req.url, 'http://localhost').searchParams.get('check') === '1';
