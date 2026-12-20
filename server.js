@@ -2303,7 +2303,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .card-head{cursor:pointer;-webkit-user-select:none;user-select:none}
 .card-head::after{content:"";flex:none;width:8px;height:8px;margin-left:2px;border-right:2px solid var(--dim);border-bottom:2px solid var(--dim);transform:rotate(45deg);transition:transform .2s}
 .card.collapsed .card-head::after{transform:rotate(-45deg)}
-.card.collapsed>*:not(.card-head){display:none!important}
+.card.collapsed .card-head~*{display:none!important}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
 .card-title{display:flex;align-items:center;gap:10px;min-width:0}
 .card-ico{width:32px;height:32px;flex:none;display:grid;place-items:center;border-radius:8px;background:var(--acc);color:#fff}
