@@ -2637,6 +2637,7 @@ function renderUpdateCard(u){
     '<pre class="upd-log" id="updLog"'+(logs.length?'':' hidden')+'>'+esc(logs.join('\\n'))+'</pre>'+
     '<p class="hint">点「立即更新」后由独立后台进程执行，面板关闭、手机锁屏或切到后台都不会中断；再次打开面板会立即恢复实时进度。更新完成后面板自动刷新，失败会自动回滚到旧版本。</p>';
   box.innerHTML=html;
+  initCollapse();
 }
 async function pollUpdate(){
   if(updPolling)return;updPolling=true;
@@ -2775,7 +2776,9 @@ function initCollapse(){
   document.querySelectorAll('.card').forEach(function(card){
     var head=card.querySelector('.card-head');if(!head)return;
     var title=(card.querySelector('h2')||{}).textContent||'';
-    if(title.indexOf('在线更新')>=0||title.indexOf('同步状态')>=0||title.indexOf('服务器设置')>=0)card.classList.add('collapsed');
+    if(!card.dataset.collapseInit&&(title.indexOf('在线更新')>=0||title.indexOf('同步状态')>=0||title.indexOf('服务器设置')>=0))card.classList.add('collapsed');
+    if(head.dataset.collapseBound)return;
+    head.dataset.collapseBound='1';card.dataset.collapseInit='1';
     head.addEventListener('click',function(e){
       if(e.target.closest('button,input,a,select,label'))return;
       card.classList.toggle('collapsed');
