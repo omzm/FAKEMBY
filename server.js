@@ -2775,7 +2775,7 @@ async function loadLogs(){
       var t=new Date(it.at);var p=function(n){return String(n).padStart(2,'0');};
       return p(t.getHours())+':'+p(t.getMinutes())+':'+p(t.getSeconds())+' '+it.text;
     });
-    box.textContent=lines.length?lines.join('\n'):'暂无日志';
+    box.textContent=lines.length?lines.join(String.fromCharCode(10)):'暂无日志';
     box.scrollTop=box.scrollHeight;
   }catch(e){box.textContent='日志加载失败：'+e.message;}
   clearTimeout(logTimer);
