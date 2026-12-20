@@ -2776,7 +2776,7 @@ function initCollapse(){
   document.querySelectorAll('.card').forEach(function(card){
     var head=card.querySelector('.card-head');if(!head)return;
     var title=(card.querySelector('h2')||{}).textContent||'';
-    if(!card.dataset.collapseInit&&(title.indexOf('在线更新')>=0||title.indexOf('同步状态')>=0||title.indexOf('服务器设置')>=0))card.classList.add('collapsed');
+    if(!card.dataset.collapseInit&&title.indexOf('运行日志')<0)card.classList.add('collapsed');
     if(head.dataset.collapseBound)return;
     head.dataset.collapseBound='1';card.dataset.collapseInit='1';
     head.addEventListener('click',function(e){
