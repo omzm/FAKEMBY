@@ -2300,6 +2300,10 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .stat-foot{margin-top:5px;color:var(--dim);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card{background:var(--panel);border:0;border-radius:var(--r-lg);padding:16px;margin-bottom:12px;box-shadow:var(--sh)}
 .card:hover{border-color:var(--hair2)}
+.card-head{cursor:pointer;-webkit-user-select:none;user-select:none}
+.card-head::after{content:"";flex:none;width:8px;height:8px;margin-left:2px;border-right:2px solid var(--dim);border-bottom:2px solid var(--dim);transform:rotate(45deg);transition:transform .2s}
+.card.collapsed .card-head::after{transform:rotate(-45deg)}
+.card.collapsed>*:not(.card-head){display:none!important}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
 .card-title{display:flex;align-items:center;gap:10px;min-width:0}
 .card-ico{width:32px;height:32px;flex:none;display:grid;place-items:center;border-radius:8px;background:var(--acc);color:#fff}
@@ -2759,6 +2763,7 @@ async function main(){
   '<div class="modal-mask" id="devicesMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="devicesTitle" style="width:min(100%,460px)"><h3 id="devicesTitle">登录设备</h3><div id="devicesBody" style="margin-top:10px"></div></div></div>'+
   '<div class="toast" id="toast"></div>';
   bindUserActions();
+  initCollapse();
   loadLogs();
   updState=st.update||{};renderUpdateCard(updState);
   var updPending=false;try{updPending=localStorage.getItem('fakemby_update_pending')==='1';}catch(e){}
@@ -2766,6 +2771,17 @@ async function main(){
   if(tmdbSearched)renderTmdbResults(tmdbResults);
 }
 document.addEventListener('click',function(e){var dm=document.getElementById('devicesMask');if(dm&&e.target===dm)dm.hidden=true;});
+function initCollapse(){
+  document.querySelectorAll('.card').forEach(function(card){
+    var head=card.querySelector('.card-head');if(!head)return;
+    var title=(card.querySelector('h2')||{}).textContent||'';
+    if(title.indexOf('在线更新')>=0||title.indexOf('同步状态')>=0||title.indexOf('服务器设置')>=0)card.classList.add('collapsed');
+    head.addEventListener('click',function(e){
+      if(e.target.closest('button,input,a,select,label'))return;
+      card.classList.toggle('collapsed');
+    });
+  });
+}
 var logTimer=null;
 async function loadLogs(){
   var box=document.getElementById('logBox');if(!box)return;
