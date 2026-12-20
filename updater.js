@@ -11,7 +11,7 @@ const crypto = require('crypto');
 const http = require('http');
 const { spawn, spawnSync } = require('child_process');
 
-const REPO = process.env.FAKEMBY_UPDATE_REPO || 'MakkaPakka518/FAKEMBY';
+const REPO = process.env.FAKEMBY_UPDATE_REPO || 'omzm/FAKEMBY';
 const BRANCH = process.env.FAKEMBY_UPDATE_BRANCH || 'main';
 const GITHUB_BASE = (process.env.FAKEMBY_UPDATE_GITHUB_BASE || 'https://github.com').replace(/\/$/, '');
 const RAW_BASE = (process.env.FAKEMBY_UPDATE_RAW_BASE || 'https://raw.githubusercontent.com').replace(/\/$/, '');
