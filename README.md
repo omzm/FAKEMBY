@@ -1,5 +1,9 @@
 # FAKEMBY
 
+> 本仓库是 [MakkaPakka518/FAKEMBY](https://github.com/MakkaPakka518/FAKEMBY) 的 fork，
+> 原项目版权归原作者所有。此 fork 在原版基础上增加了 Rex 聚合多季合并、电影详情带播放源、
+> 搜索标点分词、综艺日期集号、探测不阻塞起播等本地改动。
+
 把 MacCMS 资源站（默认 czzy / `api.changzhang.tv`）转成兼容 Emby API 的「假 Emby」，
 添加到 Infuse / VidHub / SenPlayer / Rex 等支持 Emby 的播放器里浏览和播放。
 零 npm 依赖，Node ≥22.5 即可运行（`server.js` + `updater.js` + 内置 `node:sqlite`）。
