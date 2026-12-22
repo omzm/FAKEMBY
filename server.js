@@ -70,6 +70,7 @@ const SYNC_CONCURRENCY = Math.min(16, Math.max(1, Number(process.env.SYNC_CONCUR
 const SYNC_OVERLAP_MIN = Math.max(0, Number(process.env.SYNC_OVERLAP_MIN || 60));
 const SYNC_MAX_PAGES = Math.max(1, Number(process.env.SYNC_MAX_PAGES || 50)); // incremental cap per library
 const SYNC_FULL_INTERVAL_HOURS = Math.max(0, Number(process.env.SYNC_FULL_INTERVAL_HOURS || 168)); // 0 = never re-full (deletions not reconciled)
+const PLAY_CACHE_MIN = Math.max(0, Number(process.env.PLAY_CACHE_MIN ?? 10));
 const DETAIL_CACHE_MIN = Math.max(0, Number(process.env.DETAIL_CACHE_MIN || 60));
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
 const SERVER_ID = crypto.createHash('md5').update('fakemby:' + BASE_SERVER_NAME).digest('hex');
@@ -1104,6 +1105,19 @@ async function vodById(id) {
   if (!vod) throw Object.assign(new Error('not found'), { status: 404 });
   return vod;
 }
+/* 起播用：PLAY_CACHE_MIN 分钟内复用刚抓到的详情；源站抖动时退回旧缓存 */
+async function vodDetailForPlay(id) {
+  const row = db ? db.prepare('SELECT json, fetched_at FROM detail_cache WHERE vod_id=?').get(Number(id)) : null;
+  if (row && Date.now() - row.fetched_at < PLAY_CACHE_MIN * 60000) return JSON.parse(row.json);
+  try { return await vodDetailById(id, true); }
+  catch (e) {
+    if (row && e.status !== 404) {
+      console.warn('[playinfo] 源站请求失败，使用旧缓存 #' + id + ':', e.message);
+      return JSON.parse(row.json);
+    }
+    throw e;
+  }
+}
 /* full detail incl. play URLs: on-demand fetch + TTL cache; force = always live */
 async function vodDetailById(id, force = false) {
   if (db && !force && DETAIL_CACHE_MIN > 0) {
@@ -2043,14 +2057,14 @@ const systemInfo = () => ({ LocalAddress: '', ServerName: SERVER_NAME, Version: 
 async function resolvePlayable(id, force = false, uid) {
   let m = /^czzy-ep-(\d+)-(\d+)$/.exec(id);
   if (m) {
-    const vod = await vodDetailById(m[1], force);
+    const vod = await (force ? vodDetailForPlay(m[1]) : vodDetailById(m[1]));
     const ep = episodesOf(vod)[Number(m[2])];
     if (!ep) throw Object.assign(new Error('episode not found'), { status: 404 });
     return { vod, ep, item: episodeItem(vod, ep, uid, seriesInfoForVod(vod)) };
   }
   m = /^czzy-vod-(\d+)$/.exec(id);
   if (m) {
-    const vod = await vodDetailById(m[1], force);
+    const vod = await (force ? vodDetailForPlay(m[1]) : vodDetailById(m[1]));
     const eps = episodesOf(vod);
     if (!eps.length) throw Object.assign(new Error('no sources'), { status: 404 });
     return { vod, ep: eps[0], item: vodItem(vod, uid) };
@@ -2106,7 +2120,17 @@ function subtitleCodecOf(url) {
   } catch {}
   return 'vtt';
 }
-async function probeHls(url) {
+const hlsProbeInFlight = new Map();
+function probeHls(url) {
+  const key = String(url || '');
+  let job = hlsProbeInFlight.get(key);
+  if (!job) {
+    job = probeHlsOnce(key).finally(() => hlsProbeInFlight.delete(key));
+    hlsProbeInFlight.set(key, job);
+  }
+  return job;
+}
+async function probeHlsOnce(url) {
   const key = String(url || '');
   if (!/^https?:\/\//.test(key)) return null;
   const hit = hlsProbeCache.get(key);
@@ -3253,8 +3277,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, queryResult([], 0, 0));
     if (/^\/Users\/[^/]+\/Items$/.test(path) || path === '/Items')
       return send(res, 200, await handleItems(url, uid));
-    if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)$/.exec(path)) || (m = /^\/Items\/([^/]+)$/.exec(path)))
-      return send(res, 200, await itemById(m[1], uid));
+    if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)$/.exec(path)) || (m = /^\/Items\/([^/]+)$/.exec(path))) {
+      const item = await itemById(m[1], uid);
+      for (const s of item.MediaSources || []) probeHls(s.Path); // 进详情页即预热，不等待
+      return send(res, 200, item);
+    }
     if ((m = /^\/Shows\/([^/]+)\/Seasons$/.exec(path))) {
       const vodId = /^czzy-vod-(\d+)$/.exec(m[1]);
       if (!vodId) return send(res, 200, queryResult([], 0, 0));
@@ -3326,7 +3353,9 @@ const server = http.createServer(async (req, res) => {
     }
     if ((m = /^\/Items\/([^/]+)\/PlaybackInfo$/.exec(path))) {
       if (method === 'POST') await readBody(req);
-      const { ep } = await resolvePlayable(m[1], true, uid); // play URLs always fetched live
+      const t0 = Date.now();
+      const { ep } = await resolvePlayable(m[1], true, uid); // 短缓存，见 PLAY_CACHE_MIN
+      const t1 = Date.now();
       /* 探测不阻塞起播：最多等 800ms，超时的放后台跑完进缓存，
          本次先用默认媒体信息返回播放地址 */
       const probes = await Promise.all(ep.sources.map(s =>
@@ -3334,6 +3363,7 @@ const server = http.createServer(async (req, res) => {
           probeHls(s.url).catch(() => null),
           new Promise(r => setTimeout(() => r(null), 800)),
         ])));
+      console.log(`[playinfo] ${m[1]} detail=${t1 - t0}ms probe=${Date.now() - t1}ms`);
       return send(res, 200, { MediaSources: mediaSources(m[1], ep, probes),
         PlaySessionId: crypto.randomUUID().replace(/-/g, '') });
     }
