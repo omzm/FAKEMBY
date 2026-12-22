@@ -2439,6 +2439,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .card.collapsed .card-head::after{transform:rotate(-45deg)}
 .card.collapsed .card-head~*{display:none!important}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
+.card-head>.card-title{margin-right:auto}
 .card-title{display:flex;align-items:center;gap:10px;min-width:0}
 .card-ico{width:32px;height:32px;flex:none;display:grid;place-items:center;border-radius:8px;background:var(--acc);color:#fff}
 .card-ico svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -2637,7 +2638,8 @@ function tmdbCard(t){
   return '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.tmdb+'</span><div><h2>TMDB 聚合匹配</h2><p class="card-sub">为电影、连续剧、动漫、综艺写入 TMDB ID，Forward / Rex 才能按作品聚合</p></div></div><span class="tag '+tagClass+'">'+tag+'</span></div>'+
     '<label class="tmdb-switch-row"><span class="tmdb-switch-copy"><b>开启 TMDB 聚合匹配</b><small>关闭后不再向播放器输出 Tmdb，但已保存的匹配不会删除</small></span><input id="tmdbToggle" type="checkbox" '+(enabled?'checked':'')+' onchange="toggleTmdb(this.checked)"><span class="tmdb-switch"></span></label>'+
     '<form class="setting-row" onsubmit="saveTmdbKey(event)"><label class="field"><span>TMDB API Key</span><input id="tmdbKey" type="password" autocomplete="off" placeholder="'+(keySet?'已配置，留空不修改':'填写 v3 API Key 或 v4 Read Token')+'"></label><button class="btn" id="tmdbKeyBtn" type="submit">保存 Key</button></form>'+
-    '<p class="hint">Key 加密保存在本机 SQLite（也可用 TMDB_API_KEY 环境变量注入），面板不会回显。第一次开启会自动跑一遍全量；之后只补新增条目。全量按新入库倒序，随时可停，不影响增量；没匹配上或请求失败的条目会记录，可单独重试。</p>'+
+    '<p class="hint">Key 加密保存在本机，不回显。首次开启自动全量匹配，之后只补新增条目。</p>'+
+    (!enabled?(err?'<p class="form-msg err">'+esc(err)+'</p>':'')+'</section>':
     '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已匹配 <b>'+fmt(matched)+'</b> / '+fmt(eligible)+' 条</span><span>'+pct+'%</span></div><div class="tmdb-bar"><i style="width:'+pct+'%"></i></div></div>'+
     '<div class="tmdb-state"><span>'+fullLabel+' · '+fullDetail+'</span><span>'+(running&&full.current?'正在：'+esc(full.current):'')+'</span></div>'+
     '<div class="tmdb-actions"><button class="btn" type="button" onclick="startTmdbFull()" '+(running||!enabled?'disabled':'')+'>'+startLabel+'</button><button class="ghost" type="button" onclick="stopTmdbFull()" '+(running?'':'disabled')+'>停止全量</button><button class="ghost" type="button" onclick="retryTmdbFailed()" '+(retryRunning||!enabled||!keySet||failed<=0?'disabled':'')+'>'+(retryRunning?'重试中 '+fmt(retry.processed||0)+'/'+fmt(retry.total||failed):'重试失败项 '+fmt(failed))+'</button>'+(retryRunning?'<button class="ghost" type="button" onclick="stopTmdbRetry()">停止重试</button>':'')+'<button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
@@ -2648,7 +2650,7 @@ function tmdbCard(t){
     (err?'<p class="form-msg err">'+esc(err)+'</p>':'')+
     '<form class="tmdb-search" onsubmit="searchTmdb(event)"><label class="field"><span>搜索本地库并单独匹配</span><input id="tmdbSearch" value="'+esc(tmdbQuery)+'" placeholder="输入电影 / 剧集名称" autocomplete="off"></label><button class="btn" type="submit" id="tmdbSearchBtn">搜索</button></form>'+
     '<div class="tmdb-results" id="tmdbResults"></div>'+
-    '<p class="hint">自动匹配会按标题相似度、年份和季数校验；匹配不到就留空，不会硬配。需要修正时点「指定 ID」直接填 TMDB 数字 ID。</p></section>';
+    '<p class="hint">匹配有误时点「指定 ID」修正。</p></section>');
 }
 function renderTmdbResults(items){
   var box=document.getElementById('tmdbResults');if(!box)return;
@@ -2752,24 +2754,24 @@ function renderUpdateCard(u){
   var cls=running?'running':(ok===true?'ok':(ok===false?'err':''));
   var tag=running?('更新中 '+pct+'%'):(ok===true?'已更新':(ok===false?(u.rolledBack?'已回滚':'更新失败'):(available?'有新版':(u.latest?'已是最新':'未检查'))));
   var tagCls=running?'warn':(ok===true?'ok':(ok===false?'err':(available?'warn':'')));
-  var msg=u.message||(running?'正在更新…':(ok===true?'更新成功':(ok===false?'更新失败':'点击检查更新获取最新版本')));
+  var msg=u.message||(running?'正在更新…':(ok===true?'更新成功':(ok===false?'更新失败':(u.checkError?'检查更新失败':(available?'发现新版本，可以更新':(u.latest?'当前已是最新版本':'点击检查更新获取最新版本'))))));
   var ver='当前版本 <b>v'+esc(u.current||state&&state.version||'--')+'</b>';
   if(u.latest)ver+=' · 最新版本 <b>v'+esc(u.latest)+'</b>';
   if(u.checkedAt)ver+=' · 检查于 '+esc(when(new Date(u.checkedAt).toISOString()));
   if(u.checkError)ver+=' · <span style="color:var(--err)">检查失败：'+esc(u.checkError)+'</span>';
   var logs=(u.log||[]).slice(-30);
-  var html='<div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>在线更新</h2><p class="card-sub">后台下载、校验、自动备份、重启与失败回滚；离开面板或锁屏也会继续</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
+  var html='<div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>在线更新</h2><p class="card-sub">从 GitHub 拉取新版本</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
     '<div class="upd-top"><div class="upd-ver">'+ver+'</div></div>'+
-    '<div class="upd-bar '+(cls||'')+'"><i style="width:'+(running||ok===true||ok===false?pct:0)+'%"></i></div>'+
+    (cls?'<div class="upd-bar '+cls+'"><i style="width:'+pct+'%"></i></div>':'')+
     '<div class="upd-status"><span class="upd-msg">'+(running?'<span class="upd-mini-spin"></span>':'')+esc(msg)+'</span><span class="upd-pct">'+(running||ok===true||ok===false?pct+'%':'')+'</span></div>'+
     '<div class="upd-actions">'+
       '<button class="ghost" id="updCheckBtn" type="button" onclick="checkUpdate()" '+(running?'disabled':'')+'>检查更新</button>'+
-      '<button class="btn" id="updStartBtn" type="button" onclick="startUpdate(false)" '+(running||!available?'disabled':'')+'>'+(running?'更新中…':'立即更新'+(u.latest?' v'+esc(u.latest):''))+'</button>'+
+      (running||available?'<button class="btn" id="updStartBtn" type="button" onclick="startUpdate(false)" '+(running?'disabled':'')+'>'+(running?'更新中…':'立即更新 v'+esc(u.latest))+'</button>':'')+
       (!running&&u.latest&&!available?'<button class="ghost" type="button" onclick="startUpdate(true)">重装最新版</button>':'')+
     '</div>'+
     (u.changelog?'<details class="upd-changelog"><summary>查看更新日志</summary><pre>'+esc(u.changelog)+'</pre></details>':'')+
     '<pre class="upd-log" id="updLog"'+(logs.length?'':' hidden')+'>'+esc(logs.join('\\n'))+'</pre>'+
-    '<p class="hint">点「立即更新」后由独立后台进程执行，面板关闭、手机锁屏或切到后台都不会中断；再次打开面板会立即恢复实时进度。更新完成后面板自动刷新，失败会自动回滚到旧版本。</p>';
+    '<p class="hint">更新在后台执行，可关闭页面；失败自动回滚。</p>';
   box.innerHTML=html;
   initCollapse();
 }
@@ -2862,10 +2864,14 @@ async function main(){
   var libs=Object.entries(st.sync.libraries||{});
   var running=!!st.sync.running;
   var total=fmt(st.sync.totalItems);
+  var syncErr=!running&&st.sync.lastStats&&st.sync.lastStats.error||'';
+  var allDone=libs.every(function(p){return p[1]&&p[1].fullSyncDone;});
+  var syncTag=running?'同步进行中':(syncErr?'同步失败':(allDone?'已就绪':'未完成'));
+  var syncCls=syncErr?'err':(running||!allDone?'warn':'ok');
   var last=esc(when(st.sync.lastSyncAt));
   var libRows=libs.map(function(pair){
     var name=pair[0],l=pair[1]||{},done=!!l.fullSyncDone;
-    var stateHtml=done?'<span class="tag ok">已全量</span>':'<span class="tag warn">同步中 '+(l.nextPage||1)+'/'+(l.pagecount||'?')+'</span>';
+    var stateHtml=done?'<span class="tag ok">已全量</span>':'<span class="tag warn">'+(running?'同步中':'未完成')+(l.pagecount?' '+(l.nextPage||1)+'/'+l.pagecount:'')+'</span>';
     return '<div class="lib-row"><span class="lib-name">'+esc(name)+'</span><span class="lib-count">'+fmt(l.count)+'</span><span class="lib-state">'+stateHtml+'</span><span class="lib-watermark" title="'+esc(l.watermark||'')+'">'+esc(l.watermark||'—')+'</span></div>';
   }).join('');
   var users=(st.users||[]).map(function(u){
@@ -2881,15 +2887,14 @@ async function main(){
   '<main class="content"><div class="page-head"><div><h1>管理面板</h1><p>同步、账号与播放器设置</p></div><button class="ghost js-sync" type="button" onclick="runSync()">'+ICO.sync+' 立即同步</button></div>'+
   '<section class="stats">'+statCards+'</section>'+
   '<section class="card" id="updateCard"><div id="updateCardBody"></div></section>'+
-  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>同步状态</h2><p class="card-sub">本地库 '+total+' 条 · 上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量</p></div></div><span class="tag '+(running?'warn':'ok')+'">'+(running?'同步进行中':'已就绪')+'</span></div>'+
-  '<div class="lib-list"><div class="lib-row lib-head"><span>媒体库</span><span>条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg"></p></section>'+
+  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>同步状态</h2><p class="card-sub">本地库 '+total+' 条 · 上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量</p></div></div><span class="tag '+syncCls+'">'+syncTag+'</span></div>'+
+  '<div class="lib-list"><div class="lib-row lib-head"><span>媒体库</span><span>条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p></section>'+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.server+'</span><div><h2>服务器设置</h2><p class="card-sub">修改客户端显示的服务器名称</p></div></div><span class="tag">Emby</span></div>'+
   '<form class="setting-row" onsubmit="saveServerName(event)"><label class="field"><span>Emby 服务器名称</span><input id="serverNameInput" maxlength="64" value="'+esc(st.serverName||'')+'" placeholder="例如：我的影库" autocomplete="off"></label><button class="btn" id="saveNameBtn" type="submit">保存名称</button></form>'+
   '<p class="form-msg" id="nameMsg"></p><p class="hint">会显示在 Rex、SenPlayer、Infuse 的服务器列表里。连接地址 <code>http://本机IP:'+esc(st.port)+'</code>，保存后立即生效，不需要重启。</p></section>'+
   tmdbCard(st.tmdb)+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.users+'</span><div><h2>Emby 账号</h2><p class="card-sub">播放器登录用，可创建多个</p></div></div><span class="tag">'+(st.users||[]).length+' 个</span></div>'+
-  (users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有 Emby 账号，在下面创建一个</div>')+'</section>'+
-  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.plus+'</span><div><h2>新建账号</h2><p class="card-sub">创建后即可在播放器登录</p></div></div></div>'+
+  (users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有 Emby 账号，在下面创建一个</div>')+
   '<form class="form-grid" onsubmit="addUser(event)"><label class="field"><span>用户名</span><input id="nu" autocomplete="username" placeholder="例如：family" required></label><label class="field"><span>密码</span><input id="np" type="password" autocomplete="new-password" placeholder="至少 6 位" minlength="6" required></label><button class="btn" id="addUserBtn" type="submit">创建账号</button></form><p class="form-msg err" id="uerr"></p></section>'+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>运行日志</h2><p class="card-sub">最近请求、同步与报错，每 5 秒自动刷新</p></div></div><button class="ghost sm" type="button" onclick="loadLogs()">刷新</button></div>'+
   '<div class="upd-log" id="logBox" style="max-height:260px;margin-top:14px">加载中…</div></section>'+
@@ -2906,16 +2911,18 @@ async function main(){
   if(tmdbSearched)renderTmdbResults(tmdbResults);
 }
 document.addEventListener('click',function(e){var dm=document.getElementById('devicesMask');if(dm&&e.target===dm)dm.hidden=true;});
+var cardOpen={};
 function initCollapse(){
   document.querySelectorAll('.card').forEach(function(card){
     var head=card.querySelector('.card-head');if(!head)return;
     var title=(card.querySelector('h2')||{}).textContent||'';
-    if(!card.dataset.collapseInit&&title.indexOf('运行日志')<0)card.classList.add('collapsed');
+    if(!card.dataset.collapseInit){var open=title in cardOpen?cardOpen[title]:title.indexOf('运行日志')>=0;card.classList.toggle('collapsed',!open);}
     if(head.dataset.collapseBound)return;
     head.dataset.collapseBound='1';card.dataset.collapseInit='1';
     head.addEventListener('click',function(e){
       if(e.target.closest('button,input,a,select,label'))return;
-      card.classList.toggle('collapsed');
+      cardOpen[title]=!card.classList.toggle('collapsed');
+      var log=card.querySelector('#logBox');if(log)log.scrollTop=log.scrollHeight;
     });
   });
 }
