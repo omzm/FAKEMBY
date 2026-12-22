@@ -514,7 +514,14 @@ function userByToken(token) {
 }
 /* 登录失败限流：按来源 IP / 账号计数，避免面板与 Emby 登录被暴力尝试。 */
 const loginFailures = new Map();
-function clientIp(req) { return String((req.socket && req.socket.remoteAddress) || 'unknown').replace(/^::ffff:/, ''); }
+/* 仅在反代后设置 TRUST_PROXY=1；取反代追加的最后一段 */
+function clientIp(req) {
+  if (process.env.TRUST_PROXY === '1') {
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim();
+    if (fwd) return fwd;
+  }
+  return String((req.socket && req.socket.remoteAddress) || 'unknown').replace(/^::ffff:/, '');
+}
 function loginLimitRetry(key) {
   const e = loginFailures.get(key);
   if (!e) return 0;
@@ -1119,10 +1126,10 @@ async function vodDetailForPlay(id) {
   }
 }
 /* full detail incl. play URLs: on-demand fetch + TTL cache; force = always live */
-async function vodDetailById(id, force = false) {
-  if (db && !force && DETAIL_CACHE_MIN > 0) {
+async function vodDetailById(id, force = false, maxAgeMin = DETAIL_CACHE_MIN) {
+  if (db && !force && maxAgeMin > 0) {
     const row = db.prepare('SELECT json, fetched_at FROM detail_cache WHERE vod_id=?').get(Number(id));
-    if (row && Date.now() - row.fetched_at < DETAIL_CACHE_MIN * 60000) return JSON.parse(row.json);
+    if (row && Date.now() - row.fetched_at < maxAgeMin * 60000) return JSON.parse(row.json);
   }
   const data = await czzy({ ac: 'videolist', ids: String(id) }, 0, { timeout: 10000, attempts: 2 });
   const vod = data.list.find(v => String(v.vod_id) === String(id));
@@ -1227,7 +1234,8 @@ async function syncLibFull(lib) {
   let pagecount = Number(metaGet('full_pagecount_' + lib.type) || 0) || Infinity;
   const wasActive = metaGet('full_scan_active_' + lib.type) === '1';
   // 新的一轮全量从第 1 页开始清空“本轮见过”集合；从旧版检查点续跑时无法补齐前面的 seen，跳过本次删除对账。
-  const reconcile = page === 1 || wasActive;
+  if (page === 1) metaDel('full_gap_' + lib.type);
+  let reconcile = (page === 1 || wasActive) && metaGet('full_gap_' + lib.type) !== '1';
   if (page === 1) {
     db.prepare('DELETE FROM full_seen WHERE lib_type=?').run(lib.type);
     const d = new Date(), pad = n => String(n).padStart(2, '0');
@@ -1242,6 +1250,17 @@ async function syncLibFull(lib) {
     const batch = [];
     for (let i = 0; i < SYNC_CONCURRENCY && page + i <= pagecount; i++) batch.push(page + i);
     const datas = await Promise.all(batch.map(pg => czzy({ ac: 'videolist', t: lib.type, pg }, 0)));
+    /* 页数范围内返回空页视为源站异常：不推进检查点，下轮重抓；
+       连续 3 轮仍为空才跳过，并放弃本轮删除对账。 */
+    const gap = datas.findIndex((d, i) => !d.list.length && batch[i] <= Number(d.pagecount || 0));
+    if (gap >= 0) {
+      const tries = Number(metaGet('full_empty_tries_' + lib.type) || 0) + 1;
+      metaSet('full_empty_tries_' + lib.type, tries);
+      if (tries < 3) throw new Error(`第 ${batch[gap]} 页返回空列表，下轮重试`);
+      metaSet('full_gap_' + lib.type, '1');
+      reconcile = false;
+    }
+    metaDel('full_empty_tries_' + lib.type);
     for (const data of datas) {
       pagecount = Number(data.pagecount || pagecount);
       if (data.list.length) sawData = true; else emptySeen = true;
@@ -1254,7 +1273,7 @@ async function syncLibFull(lib) {
     metaSet('full_pagecount_' + lib.type, pagecount);
     if (stats.pages % 100 < SYNC_CONCURRENCY)
       console.log(`[sync] full ${lib.name} page ${Math.min(page - 1, pagecount)}/${pagecount} added=${stats.added} updated=${stats.updated} ${Math.round((Date.now() - t0) / 1000)}s`);
-    if (datas.some(d => !d.list.length)) break;
+    if (gap < 0 && datas.some(d => !d.list.length)) break;
   }
   const finished = page > pagecount || (emptySeen && pagecount === Infinity);
   if (finished && reconcile && sawData) {
@@ -1314,18 +1333,25 @@ async function runSync(reason) {
   syncState.running = true; syncState.startedAt = new Date().toISOString();
   const t0 = Date.now();
   const total = { reason, added: 0, updated: 0, unchanged: 0, pages: 0, libraries: {} };
+  const errors = [];
   try {
     const fullDue = SYNC_FULL_INTERVAL_HOURS > 0 &&
       Date.now() - Number(metaGet('last_full_at') || 0) > SYNC_FULL_INTERVAL_HOURS * 3600000;
     for (const lib of SYNC_LIBS) {
-      const s = (!libComplete(lib.type) || fullDue)
-        ? await syncLibFull(lib) : await syncLibIncremental(lib);
-      total.libraries[lib.name] = s; addStats(total, s);
+      try {
+        const s = (!libComplete(lib.type) || fullDue || metaGet('full_scan_active_' + lib.type) === '1')
+          ? await syncLibFull(lib) : await syncLibIncremental(lib);
+        total.libraries[lib.name] = s; addStats(total, s);
+      } catch (e) {
+        console.error(`[sync] ${lib.name} failed:`, e.message, '(checkpoints kept)');
+        errors.push(lib.name + '：' + e.message);
+      }
     }
+    if (errors.length) total.error = errors.join('；');
     if (fullDue || SYNC_LIBS.every(l => libComplete(l.type)) && !metaGet('last_full_at'))
       metaSet('last_full_at', Date.now());
     total.durationSec = Math.round((Date.now() - t0) / 1000);
-    metaSet('last_sync_at', new Date().toISOString());
+    if (errors.length < SYNC_LIBS.length) metaSet('last_sync_at', new Date().toISOString());
     metaSet('last_sync_stats', JSON.stringify(total));
     syncState.lastStats = total; syncState.lastFinishedAt = new Date().toISOString();
     console.log(`[sync] ${reason} done: pages=${total.pages} added=${total.added} updated=${total.updated} ${total.durationSec}s`);
@@ -1592,8 +1618,7 @@ async function resumeEntries(uid, start, limit) {
   const seriesOnly = series.filter(s => !episodes.has(s.vodId));
   const merged = [...movies, ...bySeries, ...seriesOnly].sort((a, b) => b.at - a.at);
   const picked = merged.slice(0, Math.max(0, start) + Math.max(1, limit));
-  const items = [];
-  for (const e of picked) { try { items.push(await itemById(e.id, uid)); } catch {} }
+  const items = await itemsByIds(picked.map(e => e.id), uid);
   return { items: items.slice(Math.max(0, start), Math.max(0, start) + Math.max(1, limit)), total: merged.length };
 }
 
@@ -1716,10 +1741,7 @@ async function historyItems(uid, wantEpisodes, wantMovies, start, limit) {
     }
   }
   picked.sort((a, b) => b.at - a.at);
-  const items = [];
-  for (const e of picked.slice(0, Math.max(0, start) + Math.max(1, limit))) {
-    try { items.push(await itemById(e.id, uid)); } catch {}
-  }
+  const items = await itemsByIds(picked.slice(0, Math.max(0, start) + Math.max(1, limit)).map(e => e.id), uid);
   return { items: items.slice(Math.max(0, start), Math.max(0, start) + Math.max(1, limit)), total: picked.length };
 }
 
@@ -1739,16 +1761,19 @@ async function nextUpItems(uid, limit) {
     byVod.set(m[1], old);
   }
   const items = [];
-  for (const [vodId, info] of [...byVod.entries()].sort((a, b) => b[1].at - a[1].at)) {
-    if (items.length >= limit) break;
-    try {
-      const vod = await vodDetailById(vodId);
-      const eps = episodesOf(vod);
-      const nextEp = eps[Math.max(info.playedIndex + 1, info.resumeIndex)];
-      if (nextEp) items.push(episodeItem(vod, nextEp, uid, seriesInfoForVod(vod)));
-    } catch {}
+  const queue = [...byVod.entries()].sort((a, b) => b[1].at - a[1].at);
+  for (let i = 0; i < queue.length && items.length < limit; i += 4) {
+    const batch = await mapLimit(queue.slice(i, i + 4), 4, async ([vodId, info]) => {
+      try {
+        const vod = await vodDetailById(vodId, false, LIST_CACHE_MIN);
+        const eps = episodesOf(vod);
+        const nextEp = eps[Math.max(info.playedIndex + 1, info.resumeIndex)];
+        return nextEp ? episodeItem(vod, nextEp, uid, seriesInfoForVod(vod)) : null;
+      } catch { return null; }
+    });
+    items.push(...batch.filter(Boolean));
   }
-  return items;
+  return items.slice(0, limit);
 }
 function imageTags(vod) {
   return vod.vod_pic ? { Primary: crypto.createHash('md5').update(vod.vod_pic).digest('hex') } : {};
@@ -2278,8 +2303,7 @@ async function handleItems(url, uid) {
   const year = q.get('Years') ? q.get('Years').split(',')[0] : '';
 
   if (ids.length) {
-    const items = [];
-    for (const id of ids.slice(0, 100)) { try { items.push(await itemById(id, uid)); } catch {} }
+    const items = await itemsByIds(ids.slice(0, 100), uid);
     return queryResult(items, items.length, 0);
   }
   let m;
@@ -2335,7 +2359,19 @@ async function handleItems(url, uid) {
   if (types.length) items = items.filter(it => types.includes(it.Type));
   return queryResult(items, total, start);
 }
-async function itemById(id, uid) {
+/* 列表页可用一天内的详情缓存（条目有更新时同步任务会清掉缓存） */
+const LIST_CACHE_MIN = DETAIL_CACHE_MIN > 0 ? Math.max(DETAIL_CACHE_MIN, 1440) : 0;
+async function mapLimit(list, n, fn) {
+  const out = new Array(list.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => {
+    while (next < list.length) { const i = next++; out[i] = await fn(list[i]); }
+  }));
+  return out;
+}
+const itemsByIds = async (ids, uid) =>
+  (await mapLimit(ids, 4, id => itemById(id, uid, LIST_CACHE_MIN).catch(() => null))).filter(Boolean);
+async function itemById(id, uid, maxAgeMin) {
   let m;
   if ((m = /^czzy-lib-(\d+)$/.exec(id))) {
     const lib = LIBRARIES.find(l => l.type === Number(m[1]));
@@ -2347,7 +2383,7 @@ async function itemById(id, uid) {
     return seasonItem(vod, uid, seriesInfoForVod(vod));
   }
   if ((m = /^czzy-ep-(\d+)-(\d+)$/.exec(id))) {
-    const vod = await vodDetailById(m[1]);
+    const vod = await vodDetailById(m[1], false, maxAgeMin);
     const ep = episodesOf(vod)[Number(m[2])];
     if (!ep) throw Object.assign(new Error('not found'), { status: 404 });
     return episodeItem(vod, ep, uid, seriesInfoForVod(vod));
@@ -2360,7 +2396,7 @@ async function itemById(id, uid) {
     if (movie) {
       /* Rex 看详情的 MediaSources 判断有没有资源，电影以前没带被判没资源。 */
       try {
-        const detail = await vodDetailById(m[1]);
+        const detail = await vodDetailById(m[1], false, maxAgeMin);
         const ep = episodesOf(detail)[0];
         if (ep) {
           const sources = mediaSources(id, ep);
@@ -3198,8 +3234,11 @@ async function handlePanel(req, res, path, method) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  let path = decodeURIComponent(url.pathname).replace(/\/+$/, '') || '/';
+  let url, path;
+  try {
+    url = new URL(req.url, 'http://localhost');
+    path = decodeURIComponent(url.pathname).replace(/\/+$/, '') || '/';
+  } catch { return send(res, 400, { ErrorMessage: 'Bad request' }); }
   if (path.toLowerCase().startsWith('/emby/')) path = path.slice(5);
   else if (path.toLowerCase() === '/emby') path = '/';
   const method = req.method;
@@ -3249,13 +3288,14 @@ const server = http.createServer(async (req, res) => {
     let m;
     if (path === '/Sync/Status') return send(res, 200, syncStatus());
     if (path === '/Sync/Run' && method === 'POST') {
+      if (!panelAuthed(req)) return send(res, 403, { ErrorMessage: 'Panel login required' });
       runSync('manual'); // async; poll /Sync/Status
       return send(res, 202, { started: true, running: syncState.running });
     }
     if (path === '/System/Info') return send(res, 200, systemInfo());
     if (path === '/System/Configuration' || path === '/Branding/Configuration')
       return send(res, 200, { LoginDisclaimer: '', CustomCss: '' });
-    if (path === '/Users') return send(res, 200, listUsers().map(userObj));
+    if (path === '/Users') return send(res, 200, (currentUser ? [currentUser] : listUsers()).map(userObj));
     if (/^\/Users\/[^/]+$/.test(path)) return send(res, 200, userObj(currentUser || listUsers()[0]));
     if (/^\/Users\/[^/]+\/Views$/.test(path))
       return send(res, 200, queryResult(LIBRARIES.map(l => libraryItem(l, uid)), LIBRARIES.length, 0));

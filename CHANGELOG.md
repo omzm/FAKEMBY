@@ -1,5 +1,14 @@
 # 更新日志
 
+## 2.1.6 · 2026-12-22
+
+- 起播优化：播放地址短缓存（`PLAY_CACHE_MIN`）、详情页预热探测、`[playinfo]` 耗时日志。
+- 管理面板：保留卡片展开状态、同步失败提示、精简更新/TMDB/账号卡片。
+- 修复异常路径导致进程退出；全量同步遇空页不再跳过；单个库失败不影响其他库。
+- 账号只能看到自己；`/Sync/Run` 需要面板登录；新增 `TRUST_PROXY`。
+- 观看历史、继续观看、NextUp 并发读取并复用缓存。
+- 安装脚本和 README 指向 omzm/FAKEMBY。
+
 ## 2.1.5 · 2026-12-20
 
 - 合并 PR #1：同一 TMDB 剧的多季在列表/搜索聚合为单个 Series，`/Shows/:id/Seasons` 一次返回全部季，`/Shows/:id/Episodes` 支持 `SeasonId` 指定季；季/集条目补 `ProviderIds.Tmdb`。

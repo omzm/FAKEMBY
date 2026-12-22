@@ -15,7 +15,7 @@ FTS5 中文搜索、播放器 SortBy 排序、TMDB 聚合匹配（季数/失败�
 ## 一键部署（VPS，推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FAKEMBY/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/omzm/FAKEMBY/main/install.sh | bash
 ```
 
 脚本会锁定到带 `SHA256SUMS` 的发布 tag，下载源码包后**校验 SHA256**，再安装到
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FAKEMBY/main/install.
 `ProtectSystem=strict`，只放开 `/opt/fakemby` 可写），并尝试放行防火墙、自检。
 重跑同一命令可升级（保留数据与原 `.env`）。
 非交互：`FAKEMBY_PORT=8096 FAKEMBY_PANEL_PASSWORD=xxx bash install.sh`；
-指定版本：`FAKEMBY_VERSION=2.1.5 bash install.sh`；
+指定版本：`FAKEMBY_VERSION=2.1.6 bash install.sh`；
 只看计划不执行：`bash install.sh --dry-run`。
 
 装完打开 `http://你的VPSIP:端口`，用面板管理密码登录，在面板里
@@ -86,6 +86,7 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 |---|---|---|
 | `PORT` | `8096` | 监听端口（面板与 Emby API 同端口） |
 | `HOST` | `0.0.0.0` | 监听地址 |
+| `TRUST_PROXY` | `0` | 在反代后设 `1`，按 `X-Forwarded-For` 限流；直接暴露时不要开 |
 | `PANEL_PASSWORD` | 空（面板禁用） | **面板管理密码**，一键部署时询问设置 |
 | `TOKEN_SECRET` | 由面板密码派生（会警告） | 会话 token 密钥，安装脚本自动生成随机串；请显式设置，Compose 未设置会拒绝启动 |
 | `EMBY_USERNAME` / `EMBY_PASSWORD` | 空 | 可选：预置一个 Emby 账号（不存在时创建）；日常在面板管理 |
@@ -97,7 +98,8 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 | `SYNC_OVERLAP_MIN` | `60` | 增量重叠窗口（分钟） |
 | `SYNC_MAX_PAGES` | `50` | 每库每轮增量最多抓页数；超限保存断点，下轮接着抓，水位线追平才推进 |
 | `SYNC_FULL_INTERVAL_HOURS` | `168` | 定期全量对账周期（小时）；全量完成时删除源站已删条目，0=关闭对账 |
-| `DETAIL_CACHE_MIN` | `60` | 详情/播放线路缓存分钟数；PlaybackInfo 始终现取 |
+| `DETAIL_CACHE_MIN` | `60` | 详情/播放线路缓存分钟数 |
+| `PLAY_CACHE_MIN` | `10` | PlaybackInfo 复用详情缓存的分钟数，`0` = 每次现取 |
 | `SYNC_ONLY_TYPES` | 空 | 只同步指定大类 type（逗号分隔），测试/减负用 |
 | `TOKEN_TTL_DAYS` | `180` | 新登录会话有效期（天），使用中滑动续期 |
 | `LEGACY_TOKEN_GRACE_DAYS` | `7` | 旧版 HMAC token 兼容宽限期（天）；首次升级后开始计时，到期后必须重新登录拿可吊销会话，设为 `0` 立即失效 |
@@ -109,7 +111,7 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 | `TMDB_DELAY_MS` | `320` | TMDB 全量匹配每条间隔（毫秒） |
 | `FAKEMBY_SERVICE` | `fakemby` | systemd 服务名（在线更新检测用） |
 | `FAKEMBY_DEPLOY_MODE` | 自动 | 可强制 `direct` / `systemd` / `docker` |
-| `FAKEMBY_UPDATE_REPO` | `MakkaPakka518/FAKEMBY` | 在线更新仓库（fork 可覆盖） |
+| `FAKEMBY_UPDATE_REPO` | `omzm/FAKEMBY` | 在线更新仓库（fork 可覆盖） |
 | `FAKEMBY_UPDATE_BRANCH` | `main` | 在线更新分支 |
 | `FAKEMBY_UPDATE_GITHUB_BASE` / `FAKEMBY_UPDATE_RAW_BASE` | GitHub 官方 | 更新源镜像地址（自建镜像时用） |
 | `SOURCE_REFERER` | 源站 origin | 请求源站/海报时带的 Referer |
@@ -161,7 +163,7 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
   全量会话标记的从中途续跑时会跳过删除步骤，防止误删。
 - **本地响应**：列表/详情/搜索/Genres/Years/分页全部查本地 SQLite（毫秒级）。
   只存裁剪元数据；`vod_play_url` 不入库，剧集列表按需抓取并缓存 60 分钟，
-  PlaybackInfo 每次现取保证直链新鲜。
+  PlaybackInfo 按 `PLAY_CACHE_MIN` 短缓存。
 - **搜索与排序**：搜索长度 ≥3 走 SQLite FTS5 trigram 全文索引（短词回退 LIKE）；
   `Items` 支持 `SortBy` 白名单：`SortName`（标题）、`DateCreated`（入库时间）、
   `CommunityRating`（评分）、`ProductionYear`（年份）、`PremiereDate`/`DateModified`

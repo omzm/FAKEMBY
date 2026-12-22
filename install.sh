@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # FAKEMBY one-click installer
-#   curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/FAKEMBY/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/omzm/FAKEMBY/main/install.sh | bash
 # Locks to a release tag (vX.Y.Z), verifies SHA256SUMS, installs a dedicated
 # unprivileged systemd service and writes .env with a random TOKEN_SECRET.
 # Interactive: asks for the open port and the PANEL admin password
 # (not an Emby account password — Emby accounts are created in the panel).
 # Non-interactive: FAKEMBY_PORT=8096 FAKEMBY_PANEL_PASSWORD=xxx bash install.sh
 # Dry run:         bash install.sh --dry-run   (prints the plan, changes nothing)
-# Pin version:     FAKEMBY_VERSION=2.1.5 bash install.sh
+# Pin version:     FAKEMBY_VERSION=2.1.6 bash install.sh
 set -euo pipefail
 
-REPO="MakkaPakka518/FAKEMBY"
+REPO="omzm/FAKEMBY"
 INSTALL_DIR="${FAKEMBY_DIR:-/opt/fakemby}"
 SERVICE_USER="${FAKEMBY_USER:-fakemby}"
 TMP=""
@@ -52,7 +52,7 @@ if [ -z "$RELEASE_VERSION" ]; then
 fi
 case "$RELEASE_VERSION" in
   [0-9]*.[0-9]*.[0-9]*) ;;
-  *) die "无法确定发布版本（VERSION=$RELEASE_VERSION）；可设置 FAKEMBY_VERSION=2.1.5 后重试" ;;
+  *) die "无法确定发布版本（VERSION=$RELEASE_VERSION）；可设置 FAKEMBY_VERSION=2.1.6 后重试" ;;
 esac
 RELEASE_TAG="v$RELEASE_VERSION"
 
