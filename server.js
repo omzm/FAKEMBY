@@ -2506,10 +2506,6 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .stat-badge{position:absolute;top:11px;right:12px;font-size:13px;font-weight:800;color:#e5484d}
 .card{background:var(--panel);border:0;border-radius:var(--r-lg);padding:16px;margin-bottom:12px;box-shadow:var(--sh)}
 .card:hover{border-color:var(--hair2)}
-.card-head{cursor:pointer;-webkit-user-select:none;user-select:none}
-.card-head::after{content:"";flex:none;width:8px;height:8px;margin-left:2px;border-right:2px solid var(--dim);border-bottom:2px solid var(--dim);transform:rotate(45deg);transition:transform .2s}
-.card.collapsed .card-head::after{transform:rotate(-45deg)}
-.card.collapsed .card-head~*{display:none!important}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
 .card-head>.card-title{margin-right:auto}
 .card-title{display:flex;align-items:center;gap:10px;min-width:0}
@@ -2649,6 +2645,17 @@ input:focus{background:rgba(118,118,128,.08);box-shadow:0 0 0 2px var(--acc-soft
 }
 @media(max-width:380px){.brand-mark{width:30px;height:30px}.brand-sub{display:none}.stat{padding:12px}.stat-value{font-size:19px}.page-head h1{font-size:21px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+.shell{display:grid;grid-template-columns:180px minmax(0,1fr);gap:22px;align-items:start}
+.nav{position:sticky;top:76px;display:flex;flex-direction:column;gap:4px}
+.nav a{position:relative;padding:11px 14px;border-radius:12px;color:var(--sub);text-decoration:none;font-weight:650}
+.nav a.on{background:var(--acc-soft);color:var(--acc)}
+.nav a.dot::after{content:"";position:absolute;right:10px;top:10px;width:7px;height:7px;border-radius:50%;background:#e5484d}
+.view{display:none;min-width:0}.view.on{display:block;animation:fade .2s}
+.check{display:flex;align-items:center;gap:6px;color:var(--sub);font-size:12px;white-space:nowrap}.check input{width:auto;height:auto}
+@media(max-width:700px){.shell{display:block}.app{padding-bottom:90px}
+.nav{position:fixed;top:auto;bottom:0;left:0;right:0;z-index:40;flex-direction:row;padding:8px 10px calc(8px + env(safe-area-inset-bottom));background:var(--panel);border-top:1px solid var(--hair)}
+.nav a{flex:1;text-align:center;padding:10px 4px}}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0b0b0f;--panel:#1c1c1e;--panel2:#2c2c2e;--elev:#2c2c2e;--hair:rgba(235,235,245,.12);--hair2:rgba(235,235,245,.22);--txt:#f5f5f7;--sub:rgba(235,235,245,.72);--dim:rgba(235,235,245,.5);--acc:#0a84ff;--ok:#30d158;--warn:#ff9f0a;--err:#ff6961}.topbar{background:rgba(11,11,15,.82)}}
 </style></head>
 <body><div class="app" id="app"><div class="boot"><span class="spinner"></span>加载中…</div></div>
 <script>
@@ -2845,6 +2852,7 @@ function renderUpdateCard(u){
     '<pre class="upd-log" id="updLog"'+(logs.length?'':' hidden')+'>'+esc(logs.join('\\n'))+'</pre>'+
     '<p class="hint">更新在后台执行，可关闭页面；失败自动回滚。</p>';
   box.innerHTML=html;
+  var tab=document.querySelector('[data-tab="system"]');if(tab)tab.classList.toggle('dot',available);
   initCollapse();
 }
 async function pollUpdate(){
@@ -2956,26 +2964,35 @@ async function main(){
     statCard('媒体库',libs.length+' 个','电影 / 剧集 / 动漫 / 综艺','')+
     statCard('同步间隔',fmt(st.sync.intervalMin)+' 分钟',running?'正在同步':'自动增量','')+
     statCard('服务器',esc(st.serverName||'czzy'),'Emby 显示名','statServer');
+  var keep={};['nu','np','tmdbKey'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});
   app.innerHTML='<header class="topbar"><div class="brand"><span class="brand-mark">'+ICO.play+'</span><span class="brand-copy"><span class="brand-title">FAKEMBY</span><span class="brand-sub">EMBY GATEWAY</span></span></div><span class="spacer"></span><span class="conn'+(running?' warn':'')+'"><i></i>'+(running?'同步中':'运行中')+'</span><button class="icon-btn" type="button" onclick="logout()" aria-label="退出面板" title="退出面板">'+ICO.logout+'</button></header>'+
-  '<main class="content"><div class="page-head"><div><h1>管理面板</h1><p>同步、账号与播放器设置</p></div><button class="ghost js-sync" type="button" onclick="runSync()">'+ICO.sync+' 立即同步</button></div>'+
+  '<div class="shell"><nav class="nav">'+TABS.map(function(t){return '<a href="#'+t[0]+'" data-tab="'+t[0]+'">'+t[1]+'</a>';}).join('')+'</nav><main class="content">'+
+  '<div class="view" data-view="home"><div class="page-head"><div><h1>概览</h1><p>媒体库与同步状态</p></div><button class="ghost js-sync" type="button" onclick="runSync()" '+(running?'disabled':'')+'>'+ICO.sync+(running?' 同步中…':' 立即同步')+'</button></div>'+
   '<section class="stats">'+statCards+'</section>'+
-  '<section class="card" id="updateCard"><div id="updateCardBody"></div></section>'+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>同步状态</h2><p class="card-sub">本地库 '+total+' 条 · 上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量</p></div></div><span class="tag '+syncCls+'">'+syncTag+'</span></div>'+
   '<div class="lib-list"><div class="lib-row lib-head"><span>媒体库</span><span>条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p></section>'+
-  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.server+'</span><div><h2>服务器设置</h2><p class="card-sub">修改客户端显示的服务器名称</p></div></div><span class="tag">Emby</span></div>'+
-  '<form class="setting-row" onsubmit="saveServerName(event)"><label class="field"><span>Emby 服务器名称</span><input id="serverNameInput" maxlength="64" value="'+esc(st.serverName||'')+'" placeholder="例如：我的影库" autocomplete="off"></label><button class="btn" id="saveNameBtn" type="submit">保存名称</button></form>'+
-  '<p class="form-msg" id="nameMsg"></p><p class="hint">会显示在 Rex、SenPlayer、Infuse 的服务器列表里。连接地址 <code>http://本机IP:'+esc(st.port)+'</code>，保存后立即生效，不需要重启。</p></section>'+
+  '</div><div class="view" data-view="tmdb"><div class="page-head"><div><h1>匹配</h1><p>TMDB 聚合与手动修正</p></div></div>'+
   tmdbCard(st.tmdb)+
+  '</div><div class="view" data-view="users"><div class="page-head"><div><h1>账号</h1><p>播放账号与登录设备</p></div></div>'+
   '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.users+'</span><div><h2>Emby 账号</h2><p class="card-sub">播放器登录用，可创建多个</p></div></div><span class="tag">'+(st.users||[]).length+' 个</span></div>'+
   (users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有 Emby 账号，在下面创建一个</div>')+
   '<form class="form-grid" onsubmit="addUser(event)"><label class="field"><span>用户名</span><input id="nu" autocomplete="username" placeholder="例如：family" required></label><label class="field"><span>密码</span><input id="np" type="password" autocomplete="new-password" placeholder="至少 6 位" minlength="6" required></label><button class="btn" id="addUserBtn" type="submit">创建账号</button></form><p class="form-msg err" id="uerr"></p></section>'+
-  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>运行日志</h2><p class="card-sub">最近请求、同步与报错，每 5 秒自动刷新</p></div></div><button class="ghost sm" type="button" onclick="loadLogs()">刷新</button></div>'+
+  '</div><div class="view" data-view="system"><div class="page-head"><div><h1>系统</h1><p>更新、服务器名称与日志</p></div></div>'+
+  '<section class="card" id="updateCard"><div id="updateCardBody"></div></section>'+
+  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.server+'</span><div><h2>服务器设置</h2><p class="card-sub">修改客户端显示的服务器名称</p></div></div><span class="tag">Emby</span></div>'+
+  '<form class="setting-row" onsubmit="saveServerName(event)"><label class="field"><span>Emby 服务器名称</span><input id="serverNameInput" maxlength="64" value="'+esc(st.serverName||'')+'" placeholder="例如：我的影库" autocomplete="off"></label><button class="btn" id="saveNameBtn" type="submit">保存名称</button></form>'+
+  '<p class="form-msg" id="nameMsg"></p><p class="hint">会显示在 Rex、SenPlayer、Infuse 的服务器列表里。连接地址 <code>http://本机IP:'+esc(st.port)+'</code>，保存后立即生效，不需要重启。</p></section>'+
+  '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>运行日志</h2><p class="card-sub">最近请求、同步与报错，每 5 秒自动刷新</p></div></div><label class="check"><input type="checkbox" id="errOnly" onchange="errOnly=this.checked;loadLogs()" '+(errOnly?'checked':'')+'>只看异常</label><button class="ghost sm" type="button" onclick="loadLogs()">刷新</button></div>'+
   '<div class="upd-log" id="logBox" style="max-height:260px;margin-top:14px">加载中…</div></section>'+
-  '<footer class="foot"><span>FAKEMBY · 本地媒体库</span><button class="link-btn" type="button" onclick="logout()">退出面板</button></footer></main>'+
+  '</div>'+
+  '<footer class="foot"><span>FAKEMBY · 本地媒体库</span><button class="link-btn" type="button" onclick="logout()">退出面板</button></footer></main></div>'+
   '<div class="modal-mask" id="modalMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><h3 id="modalTitle"></h3><p id="modalDesc"></p><label class="field" id="modalField" hidden><span id="modalLabel">新密码</span><input id="modalInput" type="password" autocomplete="new-password" placeholder="至少 6 位"></label><p class="form-msg err" id="modalErr"></p><div class="modal-actions"><button class="ghost" id="modalCancel" type="button">取消</button><button class="btn" id="modalOk" type="button">确认</button></div></div></div>'+
   '<div class="modal-mask" id="devicesMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="devicesTitle" style="width:min(100%,460px)"><h3 id="devicesTitle">登录设备</h3><div id="devicesBody" style="margin-top:10px"></div></div></div>'+
   '<div class="toast" id="toast"></div>';
+  Object.keys(keep).forEach(function(id){var el=document.getElementById(id);if(el)el.value=keep[id];});
   bindUserActions();
+  showTab();
+  clearTimeout(syncTimer);if(running)syncTimer=setTimeout(refreshWhenIdle,5000);
   initCollapse();
   loadLogs();
   updState=st.update||{};renderUpdateCard(updState);
@@ -2984,27 +3001,24 @@ async function main(){
   if(tmdbSearched)renderTmdbResults(tmdbResults);
 }
 document.addEventListener('click',function(e){var dm=document.getElementById('devicesMask');if(dm&&e.target===dm)dm.hidden=true;});
-var cardOpen={};
-function initCollapse(){
-  document.querySelectorAll('.card').forEach(function(card){
-    var head=card.querySelector('.card-head');if(!head)return;
-    var title=(card.querySelector('h2')||{}).textContent||'';
-    if(!card.dataset.collapseInit){var open=title in cardOpen?cardOpen[title]:title.indexOf('运行日志')>=0;card.classList.toggle('collapsed',!open);}
-    if(head.dataset.collapseBound)return;
-    head.dataset.collapseBound='1';card.dataset.collapseInit='1';
-    head.addEventListener('click',function(e){
-      if(e.target.closest('button,input,a,select,label'))return;
-      cardOpen[title]=!card.classList.toggle('collapsed');
-      var log=card.querySelector('#logBox');if(log)log.scrollTop=log.scrollHeight;
-    });
-  });
+function initCollapse(){}
+var logTimer=null,errOnly=false,syncTimer=null;
+var TABS=[['home','概览'],['tmdb','匹配'],['users','账号'],['system','系统']];
+function showTab(){
+  var cur=location.hash.slice(1);if(!TABS.some(function(t){return t[0]===cur;}))cur='home';
+  document.querySelectorAll('[data-view]').forEach(function(v){v.classList.toggle('on',v.dataset.view===cur);});
+  document.querySelectorAll('[data-tab]').forEach(function(a){a.classList.toggle('on',a.dataset.tab===cur);});
 }
-var logTimer=null;
+window.addEventListener('hashchange',function(){showTab();window.scrollTo(0,0);});
+function refreshWhenIdle(){
+  var a=document.activeElement,busy=(a&&a.tagName==='INPUT')||document.querySelector('.modal-mask:not([hidden])')||document.hidden;
+  if(busy)syncTimer=setTimeout(refreshWhenIdle,5000);else main();
+}
 async function loadLogs(){
   var box=document.getElementById('logBox');if(!box)return;
   try{
     var d=await api('/panel/api/logs');
-    var lines=(d.items||[]).map(function(it){
+    var lines=(d.items||[]).filter(function(it){return !errOnly||it.level!=='log';}).map(function(it){
       var t=new Date(it.at);var p=function(n){return String(n).padStart(2,'0');};
       return p(t.getHours())+':'+p(t.getMinutes())+':'+p(t.getSeconds())+' '+it.text;
     });
@@ -3012,7 +3026,7 @@ async function loadLogs(){
     box.scrollTop=box.scrollHeight;
   }catch(e){box.textContent='日志加载失败：'+e.message;}
   clearTimeout(logTimer);
-  logTimer=setTimeout(function(){if(!document.hidden)loadLogs();},5000);
+  logTimer=setTimeout(function(){if(document.hidden){logTimer=setTimeout(loadLogs,5000);}else loadLogs();},5000);
 }
 function bindUserActions(){
   document.querySelectorAll('.js-devices').forEach(function(btn){btn.addEventListener('click',function(){openDevices(btn.dataset.id,btn.dataset.name);});});
