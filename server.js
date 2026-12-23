@@ -2503,6 +2503,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .stat-label{font-size:11px;color:var(--dim);font-weight:600;letter-spacing:.3px}
 .stat-value{position:relative;z-index:1;margin-top:5px;font-size:21px;line-height:1.15;font-weight:750;letter-spacing:-.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .stat-foot{margin-top:5px;color:var(--dim);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat-badge{position:absolute;top:11px;right:12px;font-size:13px;font-weight:800;color:#e5484d}
 .card{background:var(--panel);border:0;border-radius:var(--r-lg);padding:16px;margin-bottom:12px;box-shadow:var(--sh)}
 .card:hover{border-color:var(--hair2)}
 .card-head{cursor:pointer;-webkit-user-select:none;user-select:none}
@@ -2688,8 +2689,8 @@ async function doLogin(e){
   try{await api('/panel/api/login',{method:'POST',body:JSON.stringify({password:pw.value})});await main();}
   catch(ex){loginView(ex.message||'登录失败');}
 }
-function statCard(label,value,foot,id){
-  return '<div class="stat"><div class="stat-label">'+label+'</div><div class="stat-value"'+(id?' id="'+id+'"':'')+'>'+value+'</div><div class="stat-foot">'+foot+'</div></div>';
+function statCard(label,value,foot,id,badge){
+  return '<div class="stat">'+(badge?'<span class="stat-badge">'+badge+'</span>':'')+'<div class="stat-label">'+label+'</div><div class="stat-value"'+(id?' id="'+id+'"':'')+'>'+value+'</div><div class="stat-foot">'+foot+'</div></div>';
 }
 function tmdbTypeLabel(type){return ({1:'电影',2:'连续剧',3:'综艺',4:'动漫'})[Number(type)]||'';}
 function tmdbCard(t){
@@ -2951,9 +2952,7 @@ async function main(){
   }).join('');
   var today=st.sync.today||{added:0,updated:0,synced:0};
   var statCards=
-    statCard('本地条目',total,'已入库元数据','')+
-    statCard('今日新增',fmt(today.added),'今日新入库元数据','')+
-    statCard('今日同步',fmt(today.synced),'新增 '+fmt(today.added)+' · 更新 '+fmt(today.updated),'')+
+    statCard('本地条目',total,'已入库元数据 · 今日同步 '+fmt(today.synced),'','+'+fmt(today.added))+
     statCard('媒体库',libs.length+' 个','电影 / 剧集 / 动漫 / 综艺','')+
     statCard('同步间隔',fmt(st.sync.intervalMin)+' 分钟',running?'正在同步':'自动增量','')+
     statCard('服务器',esc(st.serverName||'czzy'),'Emby 显示名','statServer');
