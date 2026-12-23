@@ -1154,6 +1154,39 @@ async function windowOf(fields, start, limit) {
 
 /* ---------------- incremental sync ---------------- */
 const syncState = { running: false, startedAt: null, lastFinishedAt: null, lastStats: null, timer: null };
+/* 今日统计（服务器本地日期，即北京时间当天）：
+   今日新增 = 当天同步新入库的条目数；今日同步 = 当天同步新增+更新的条目数。
+   按日累计写进 meta（sync_day_YYYY-MM-DD），重启不丢；全量同步的 first_seen 走源站
+   vod_time_add，库里按 first_seen_at 查不到当日新增时，累计值仍然准。 */
+function todayKey(d) { const t = d || new Date(); return t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0') + '-' + String(t.getDate()).padStart(2, '0'); }
+function todaySyncStats() {
+  let added = 0, updated = 0;
+  if (db) {
+    const raw = metaGet('sync_day_' + todayKey());
+    if (raw) { try { const s = JSON.parse(raw); added = Number(s.added) || 0; updated = Number(s.updated) || 0; } catch {} }
+    else { // 本版之前没写累计时，回退查 first_seen_at 落在今天的条数
+      const start = new Date(); start.setHours(0, 0, 0, 0);
+      added = Number(db.prepare('SELECT COUNT(*) c FROM items WHERE first_seen_at>=?').get(start.getTime()).c) || 0;
+    }
+  }
+  return { date: todayKey(), added, updated, synced: added + updated };
+}
+function recordTodaySync(total) {
+  if (!db || !total) return;
+  const key = 'sync_day_' + todayKey(); let s = { added: 0, updated: 0, runs: 0 }, existed = false;
+  try { const raw = metaGet(key); if (raw) { s = JSON.parse(raw); existed = true; } } catch {}
+  if (!existed) { // 当天第一次记录：先用库里 first_seen_at 落在今天的条数打底（覆盖本版上线前今天已同步的），再只加更新数，避免本轮新增被重复算
+    const start = new Date(); start.setHours(0, 0, 0, 0);
+    s.added = Number(db.prepare('SELECT COUNT(*) c FROM items WHERE first_seen_at>=?').get(start.getTime()).c) || 0;
+    s.updated = (Number(s.updated) || 0) + (Number(total.updated) || 0);
+  } else {
+    s.added = (Number(s.added) || 0) + (Number(total.added) || 0);
+    s.updated = (Number(s.updated) || 0) + (Number(total.updated) || 0);
+  }
+  s.runs = (Number(s.runs) || 0) + 1;
+  metaSet(key, JSON.stringify(s));
+  for (let i = 7; i <= 30; i++) metaDel('sync_day_' + todayKey(new Date(Date.now() - i * 86400000))); // 只留最近 7 天
+}
 function upsertPage(list, firstSeenMode, scanLibType) {
   // firstSeenMode: 'source' (full sync: first_seen = vod_time_add) | 'now' (incremental new items)
   const stats = { added: 0, updated: 0, unchanged: 0 };
@@ -1353,6 +1386,7 @@ async function runSync(reason) {
     total.durationSec = Math.round((Date.now() - t0) / 1000);
     if (errors.length < SYNC_LIBS.length) metaSet('last_sync_at', new Date().toISOString());
     metaSet('last_sync_stats', JSON.stringify(total));
+    recordTodaySync(total);
     syncState.lastStats = total; syncState.lastFinishedAt = new Date().toISOString();
     console.log(`[sync] ${reason} done: pages=${total.pages} added=${total.added} updated=${total.updated} ${total.durationSec}s`);
   } catch (e) {
@@ -1375,6 +1409,7 @@ function syncStatus() {
     lastSyncAt: metaGet('last_sync_at'), lastFinishedAt: syncState.lastFinishedAt,
     intervalMin: SYNC_INTERVAL_MIN, overlapMin: SYNC_OVERLAP_MIN, maxPagesPerLibrary: SYNC_MAX_PAGES,
     totalItems: db ? Number(db.prepare('SELECT COUNT(*) c FROM items').get().c) : 0,
+    today: todaySyncStats(),
     libraries, lastStats };
 }
 
@@ -2914,8 +2949,11 @@ async function main(){
     var initial=(u.username||'?').slice(0,1).toUpperCase();
     return '<div class="user-row"><div class="user-main"><span class="avatar">'+esc(initial)+'</span><div class="user-copy"><div class="user-name">'+esc(u.username)+'</div><div class="user-meta">创建于 '+esc(when(u.created_at))+' · '+(Number(u.sessions||0)?fmt(u.sessions)+' 个活跃登录设备':'无新版登录会话')+'</div></div></div><div class="user-actions"><button class="ghost sm js-devices" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">设备</button><button class="ghost sm js-reset" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">改密码</button><button class="danger sm js-del" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">删除</button></div></div>';
   }).join('');
+  var today=st.sync.today||{added:0,updated:0,synced:0};
   var statCards=
     statCard('本地条目',total,'已入库元数据','')+
+    statCard('今日新增',fmt(today.added),'今日新入库元数据','')+
+    statCard('今日同步',fmt(today.synced),'新增 '+fmt(today.added)+' · 更新 '+fmt(today.updated),'')+
     statCard('媒体库',libs.length+' 个','电影 / 剧集 / 动漫 / 综艺','')+
     statCard('同步间隔',fmt(st.sync.intervalMin)+' 分钟',running?'正在同步':'自动增量','')+
     statCard('服务器',esc(st.serverName||'czzy'),'Emby 显示名','statServer');
