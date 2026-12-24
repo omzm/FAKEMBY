@@ -1,0 +1,160 @@
+/*@PANEL@*/
+async function handlePanel(req, res, path, method) {
+  let m;
+  if (path === '/' || path === '/panel' || path === '/web' || path.startsWith('/web/'))
+    return send(res, 200, PANEL_HTML, 'text/html; charset=utf-8');
+  if (path === '/panel/api/login' && method === 'POST') {
+    if (!PANEL_PASSWORD) return send(res, 503, { ErrorMessage: '未设置 PANEL_PASSWORD，面板已禁用' });
+    const limitKey = 'panel:' + clientIp(req);
+    const retry = loginLimitRetry(limitKey);
+    if (retry) { res.setHeader('Retry-After', String(retry)); return send(res, 429, { ErrorMessage: '登录失败次数过多，请 ' + Math.ceil(retry / 60) + ' 分钟后再试' }); }
+    const body = await readBody(req);
+    const got = Buffer.from(String(body.password || ''));
+    const want = Buffer.from(PANEL_PASSWORD);
+    if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
+      recordLoginFailure(limitKey, 5, 10 * 60000);
+      return send(res, 401, { ErrorMessage: '面板管理密码错误' });
+    }
+    clearLoginFailures(limitKey);
+    const exp = Date.now() + 7 * 86400000;
+    res.setHeader('Set-Cookie', 'fakemby_panel=' + encodeURIComponent(panelSessionToken(exp)) +
+      '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + 7 * 86400);
+    return send(res, 200, { ok: true });
+  }
+  if (!panelAuthed(req)) return send(res, 401, { ErrorMessage: '请先登录面板' });
+  if (path === '/panel/api/logout' && method === 'POST') {
+    res.setHeader('Set-Cookie', 'fakemby_panel=; Path=/; HttpOnly; Max-Age=0');
+    return send(res, 200, { ok: true });
+  }
+  if (path === '/panel/api/status') {
+    const sessCount = db ? new Map(db.prepare('SELECT user_id, COUNT(*) c FROM sessions GROUP BY user_id').all().map(r => [r.user_id, Number(r.c)])) : new Map();
+    return send(res, 200, { port: PORT, serverName: SERVER_NAME, version: SERVER_VERSION,
+      sync: syncStatus(), tmdb: tmdbStatus(),
+      update: updater.publicSnapshot(DATA_DIR, SERVER_VERSION),
+      users: listUsers().map(u => ({ id: u.id, username: u.username, created_at: u.created_at,
+        sessions: sessCount.get(u.id) || 0 })) });
+  }
+  if (path === '/panel/api/logs' && method === 'GET') {
+    return send(res, 200, { items: LOG_BUF.slice(-300) });
+  }
+  if (path === '/panel/api/version' && method === 'GET') {
+    const check = new URL(req.url, 'http://localhost').searchParams.get('check') === '1';
+    const snap = check ? await updater.checkForUpdate({ dataDir: DATA_DIR, currentVersion: SERVER_VERSION })
+      : updater.publicSnapshot(DATA_DIR, SERVER_VERSION);
+    return send(res, 200, snap);
+  }
+  if (path === '/panel/api/update' && method === 'POST') {
+    const body = await readBody(req);
+    let plan;
+    try { plan = detectUpdatePlan(); } catch (e) { plan = { error: e.message }; }
+    if (plan.error) return send(res, 409, { ErrorMessage: plan.error });
+    const snap = await updater.startUpdate({
+      baseDir: __dirname, dataDir: DATA_DIR, port: PORT, currentVersion: SERVER_VERSION,
+      mode: plan.mode, launchStyle: plan.launchStyle, oldPid: process.pid, force: !!body.force,
+    });
+    if (snap.ok === false && !snap.running) return send(res, 500, { ErrorMessage: snap.error || '更新启动失败', ...snap });
+    return send(res, 202, snap);
+  }
+  if (path === '/panel/api/sessions' && method === 'GET')
+    return send(res, 200, { items: listSessions() });
+  if ((m = /^\/panel\/api\/sessions\/([A-Za-z0-9]+)$/.exec(path)) && method === 'DELETE') {
+    const ok = revokeSession(m[1]);
+    return send(res, ok ? 200 : 404, ok ? { ok: true } : { ErrorMessage: '会话不存在或已失效' });
+  }
+  if ((m = /^\/panel\/api\/users\/([^/]+)\/sessions$/.exec(path)) && method === 'DELETE') {
+    const n = revokeUserSessions(m[1]);
+    return send(res, 200, { ok: true, revoked: n });
+  }
+  if (path === '/panel/api/tmdb/failed/retry' && method === 'POST') {
+    if (!TMDB_ENABLED || !TMDB_KEY) return send(res, 400, { ErrorMessage: '请先开启 TMDB 聚合匹配并配置 API Key' });
+    if (tmdbRetry.running) return send(res, 409, { ErrorMessage: '失败重试任务已在运行', ...tmdbStatus() });
+    runTmdbRetryFailed().catch(e => console.error('[tmdb] retry failed:', e.message));
+    return send(res, 202, { started: true, ...tmdbStatus() });
+  }
+  if (path === '/panel/api/tmdb/failed/stop' && method === 'POST') {
+    tmdbRetry.stopRequested = true;
+    return send(res, 200, { ok: true, ...tmdbStatus() });
+  }
+  if (path === '/panel/api/server-name' && method === 'POST') {
+    if (!db) return send(res, 503, { ErrorMessage: '数据库不可用，无法保存服务器名称' });
+    const body = await readBody(req);
+    const name = Array.from(String(body.serverName || '').trim().replace(/[\u0000-\u001f\u007f]/g, ' '))
+      .slice(0, 64).join('').trim();
+    if (!name) return send(res, 400, { ErrorMessage: '服务器名称不能为空' });
+    metaSet('server_name', name);
+    SERVER_NAME = name;
+    return send(res, 200, { ok: true, serverName: SERVER_NAME });
+  }
+  if (path === '/panel/api/users' && method === 'POST') {
+    const body = await readBody(req);
+    const u = createUser(body.username, body.password);
+    return send(res, 201, { id: u.id, username: u.username });
+  }
+  if ((m = /^\/panel\/api\/users\/([^/]+)$/.exec(path)) && method === 'DELETE') {
+    deleteUser(m[1]); return send(res, 200, { ok: true });
+  }
+  if ((m = /^\/panel\/api\/users\/([^/]+)\/password$/.exec(path)) && method === 'POST') {
+    const body = await readBody(req);
+    resetUserPassword(m[1], body.password);
+    return send(res, 200, { ok: true });
+  }
+  if (path === '/panel/api/sync' && method === 'POST') {
+    runSync('panel'); return send(res, 202, { started: true });
+  }
+  if (path === '/panel/api/tmdb/config' && method === 'POST') {
+    if (!db) return send(res, 503, { ErrorMessage: '数据库不可用，无法保存 TMDB 设置' });
+    const body = await readBody(req);
+    if (body.apiKey !== undefined && String(body.apiKey).trim() && body.enabled !== false) await tmdbSaveKey(body.apiKey);
+    if (body.enabled !== undefined) return send(res, 200, await setTmdbEnabled(!!body.enabled));
+    return send(res, 200, tmdbStatus());
+  }
+  if (path === '/panel/api/tmdb/full/start' && method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const started = startTmdbFull(!!body.reset);
+      return send(res, started ? 202 : 409, { started, ...tmdbStatus() });
+    } catch (e) { return send(res, e.status || 400, { ErrorMessage: e.message }); }
+  }
+  if (path === '/panel/api/tmdb/full/stop' && method === 'POST') {
+    stopTmdbFull();
+    return send(res, 200, { ok: true, ...tmdbStatus() });
+  }
+  if (path === '/panel/api/tmdb/search' && method === 'GET') {
+    if (!db) return send(res, 503, { ErrorMessage: '数据库不可用' });
+    const q = clean(new URL(req.url, 'http://localhost').searchParams.get('q') || '');
+    if (!q) return send(res, 400, { ErrorMessage: '请输入要搜索的剧名' });
+    const words = q.split(/[\s:：·・\-—_\/\\|，。,.!?！？'"'""''()（）\[\]【】]+/).filter(Boolean);
+    const likes = (words.length ? words : [q]).map(w => '%' + w.replace(/[\\%_]/g, ch => '\\' + ch) + '%');
+    const rows = db.prepare(`SELECT vod_id, name, year, type_id_1, first_seen_at FROM items
+      WHERE type_id_1 IN (1,2,3,4) AND ${likes.map(() => "name LIKE ? ESCAPE '\\'").join(' AND ')}
+      ORDER BY first_seen_at DESC LIMIT 24`).all(...likes);
+    return send(res, 200, { items: rows.map(r => {
+      const cur = tmdbMap.get(Number(r.vod_id));
+      return { vodId: Number(r.vod_id), name: clean(r.name), year: Number(r.year) || 0,
+        type: Number(r.type_id_1), typeName: LIBRARIES.find(l => l.type === Number(r.type_id_1))?.name || '',
+        current: cur ? { tmdbId: String(cur.tmdbId), mediaType: cur.mediaType, season: cur.season,
+          source: cur.source, title: cur.title } : null };
+    }) });
+  }
+  if (path === '/panel/api/tmdb/match' && method === 'POST') {
+    const body = await readBody(req);
+    const vodId = Number(body.vodId);
+    const vod = vodId ? localVod(vodId) : null;
+    if (!vod) return send(res, 404, { ErrorMessage: '本地库里找不到这条作品' });
+    if (body.clear) {
+      if (db) db.prepare('DELETE FROM tmdb_matches WHERE vod_id=?').run(vodId);
+      deleteTmdbMapEntry(vodId);
+      return send(res, 200, { ok: true, cleared: true });
+    }
+    try {
+      const match = await tmdbMatchVod(vod, { manualId: body.tmdbId, manualType: body.mediaType, force: true });
+      if (!match) return send(res, 404, { ErrorMessage: '没有匹配到可靠的 TMDB 条目，可手动填写 ID' });
+      return send(res, 200, { ok: true, match });
+    } catch (e) {
+      if (!body.tmdbId) tmdbMarkFailed(vodId, e.message);
+      return send(res, e.status || 502, { ErrorMessage: e.message });
+    }
+  }
+  return send(res, 404, { ErrorMessage: 'Not found: ' + path });
+}
+

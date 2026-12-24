@@ -12,6 +12,17 @@
 FTS5 中文搜索、播放器 SortBy 排序、TMDB 聚合匹配（季数/失败重试/密钥加密）、
 多用户设备级会话、海报代理 SSRF 防护、播放流探测，以及面板一键**事务式在线更新**。
 
+## 目录结构
+
+```
+src/server/   服务端源码，按编号顺序拼接
+src/panel/    管理面板（index.html / panel.css / panel.js）
+build.js      生成 server.js
+server.js     发布文件（自动生成，不要直接改）
+```
+
+改完 `src/` 后运行 `npm run build && npm test`。
+
 ## 一键部署（VPS，推荐）
 
 ```bash
@@ -29,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/omzm/FAKEMBY/main/install.sh | bash
 `ProtectSystem=strict`，只放开 `/opt/fakemby` 可写），并尝试放行防火墙、自检。
 重跑同一命令可升级（保留数据与原 `.env`）。
 非交互：`FAKEMBY_PORT=8096 FAKEMBY_PANEL_PASSWORD=xxx bash install.sh`；
-指定版本：`FAKEMBY_VERSION=2.1.6 bash install.sh`；
+指定版本：`FAKEMBY_VERSION=1.0.0 bash install.sh`；
 只看计划不执行：`bash install.sh --dry-run`。
 
 装完打开 `http://你的VPSIP:端口`，用面板管理密码登录，在面板里
@@ -102,7 +113,6 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 | `PLAY_CACHE_MIN` | `10` | PlaybackInfo 复用详情缓存的分钟数，`0` = 每次现取 |
 | `SYNC_ONLY_TYPES` | 空 | 只同步指定大类 type（逗号分隔），测试/减负用 |
 | `TOKEN_TTL_DAYS` | `180` | 新登录会话有效期（天），使用中滑动续期 |
-| `LEGACY_TOKEN_GRACE_DAYS` | `7` | 旧版 HMAC token 兼容宽限期（天）；首次升级后开始计时，到期后必须重新登录拿可吊销会话，设为 `0` 立即失效 |
 | `ALLOW_PUBLIC_USERS` | `0` | 默认 `/Users/Public` 返回空；设 `1` 才允许未登录列出用户名（仅最小字段） |
 | `IMAGE_MAX_BYTES` | `10485760` | 海报代理单张最大字节数（1–30MB） |
 | `IMAGE_TIMEOUT_MS` | `15000` | 海报代理超时（毫秒） |
@@ -181,8 +191,6 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
 - 新登录会话 token（`sess_` 前缀，数据库只存 SHA-256），
   默认 180 天有效并滑动续期；面板账号行可查看「设备」数，进入设备列表可**单设备踢下线**
   或**全部设备踢下线**。删除账号/重置密码会同步吊销该账号全部会话。
-- 旧版无时间戳 HMAC token 只在 `LEGACY_TOKEN_GRACE_DAYS`（默认首次升级后 7 天）内兼容，
-  到期后一律拒绝，必须重新登录换 `sess_` 会话；改密码/踢下线会立即失效（`legacy_revoked`）。
 - `/Users/Public` 默认返回 `[]`，不向未登录者泄露用户名。
 - 海报代理只允许 http/https + 80/443，拒绝 localhost/内网/链路本地/保留地址，
   DNS 解析后固定已验证公网 IP 防 DNS rebinding，最多 3 次重定向，要求响应为 `image/*`，

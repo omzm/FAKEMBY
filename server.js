@@ -22,6 +22,7 @@
      Episode/play URLs are fetched on demand (detail cache with TTL;
      PlaybackInfo always live) so stream URLs stay fresh. */
 const http = require('http');
+const zlib = require('zlib');
 const https = require('https');
 const dns = require('dns');
 const net = require('net');
@@ -59,8 +60,6 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const SERVER_VERSION = updater.currentVersion(__dirname) || require('./package.json').version || '0.0.0';
 const SECRET = process.env.TOKEN_SECRET || ('fakemby:' + PANEL_PASSWORD + ':' + BASE_SERVER_NAME);
 const TOKEN_TTL_DAYS = Math.max(1, Number(process.env.TOKEN_TTL_DAYS || 180));
-const LEGACY_TOKEN_GRACE_DAYS = Math.max(0, Number(process.env.LEGACY_TOKEN_GRACE_DAYS ?? 7));
-let LEGACY_TOKEN_DEADLINE = 0;
 const ALLOW_PUBLIC_USERS = process.env.ALLOW_PUBLIC_USERS === '1';
 const IMAGE_MAX_BYTES = Math.min(30 * 1024 * 1024, Math.max(1024 * 1024, Number(process.env.IMAGE_MAX_BYTES || 10 * 1024 * 1024)));
 const IMAGE_TIMEOUT_MS = Math.max(2000, Number(process.env.IMAGE_TIMEOUT_MS || 15000));
@@ -184,10 +183,6 @@ try {
        没有这个索引时 SQLite 会扫描整张 items（含 json）再临时排序，
        十万级条目在 EBS 上会把磁盘读满，请求 backlog 后表现为“连不上”。 */
     CREATE INDEX IF NOT EXISTS idx_items_time ON items(vod_time DESC, vod_id DESC);
-    /* 旧版把 type_id<100 的库本体（如短剧 type_id=5）算成 type_id_1=0，
-       掉进孤儿库浏览不到；启动时归位。 */
-    UPDATE items SET type_id_1=type_id
-      WHERE (type_id_1=0 OR type_id_1 IS NULL) AND type_id>0 AND type_id<100;
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS detail_cache(vod_id INTEGER PRIMARY KEY, json TEXT, fetched_at INTEGER);
     CREATE TABLE IF NOT EXISTS userdata(item_id TEXT PRIMARY KEY, json TEXT);
@@ -257,17 +252,6 @@ const metaGet = k => { if (!db) return null; const r = db.prepare('SELECT value 
 const metaSet = (k, v) => { if (db) db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)); };
 const metaDel = k => { if (db) db.prepare('DELETE FROM meta WHERE key=?').run(k); };
 if (db) { const savedServerName = metaGet('server_name'); if (savedServerName) SERVER_NAME = savedServerName; }
-if (db) {
-  const savedDeadline = Number(metaGet('legacy_token_deadline') || 0);
-  if (savedDeadline > 0) LEGACY_TOKEN_DEADLINE = savedDeadline;
-  else {
-    LEGACY_TOKEN_DEADLINE = Date.now() + LEGACY_TOKEN_GRACE_DAYS * 86400000;
-    metaSet('legacy_token_deadline', LEGACY_TOKEN_DEADLINE);
-  }
-} else {
-  LEGACY_TOKEN_DEADLINE = Date.now() + LEGACY_TOKEN_GRACE_DAYS * 86400000;
-}
-
 /* ---------------- TMDB aggregation matching state ---------------- */
 const TMDB_BASE = process.env.TMDB_BASE || 'https://api.themoviedb.org/3';
 const TMDB_DELAY_MS = Math.max(120, Number(process.env.TMDB_DELAY_MS || 320));
@@ -309,6 +293,7 @@ function loadStoredTmdbKey() {
 let TMDB_KEY = TMDB_KEY_ENV || loadStoredTmdbKey();
 let TMDB_ENABLED = !!db && metaGet('tmdb_enabled') === '1';
 const tmdbMap = new Map();
+const countCache = new Map();
 /* tmdbId -> Set<vod_id>，仅供 tv 匹配使用；列表/季查询按索引取兄弟季，避免每页全量扫描 tmdbMap。 */
 const tmdbTvIndex = new Map();
 function indexTmdbMatch(vodId, rec) {
@@ -326,6 +311,7 @@ function setTmdbMapEntry(vodId, rec) {
     if (oldSet) { oldSet.delete(id); if (!oldSet.size) tmdbTvIndex.delete(Number(old.tmdbId)); }
   }
   tmdbMap.set(id, rec);
+  countCache.clear();
   indexTmdbMatch(id, rec);
 }
 function deleteTmdbMapEntry(vodId) {
@@ -336,6 +322,7 @@ function deleteTmdbMapEntry(vodId) {
     if (set) { set.delete(id); if (!set.size) tmdbTvIndex.delete(Number(old.tmdbId)); }
   }
   tmdbMap.delete(id);
+  countCache.clear();
 }
 if (db) {
   for (const r of db.prepare('SELECT vod_id,tmdb_id,media_type,season,source,title,year,matched_at FROM tmdb_matches').all()) {
@@ -387,7 +374,6 @@ const libComplete = type => !!db && metaGet('full_done_' + type) === '1';
 /* COUNT(*) on 12 万条 items 仍会扫一遍索引；首页会并发打很多
    Items 请求，逐个 count 会把本来已经变小的 I/O 又叠起来。
    查询计数按 SQL+参数缓存，同步写入新数据后统一失效。 */
-const countCache = new Map();
 const libraryCoverCache = new Map();
 function localCount(clause, args = []) {
   const key = clause + JSON.stringify(args);
@@ -503,8 +489,7 @@ function userByToken(token) {
     }
     return { id: row.id, username: row.username, salt: row.salt, pass_hash: row.pass_hash, created_at: row.created_at, legacy_revoked: row.legacy_revoked };
   }
-  // 旧版无时间戳的 HMAC token 只在迁移宽限期内兼容，过期后必须重新登录拿 sess_ 会话
-  if (!LEGACY_TOKEN_DEADLINE || Date.now() > LEGACY_TOKEN_DEADLINE) return null;
+  if (db) return null; // 无数据库时没有会话表，用 HMAC token
   for (const u of listUsers()) {
     if (u.legacy_revoked) continue;
     const want = tokenFor(u);
@@ -1392,7 +1377,13 @@ async function runSync(reason) {
   } catch (e) {
     console.error('[sync] failed:', e && e.stack ? e.stack : e.message, '(checkpoints kept; will resume next round)');
     total.error = e.message; syncState.lastStats = total;
-  } finally { syncState.running = false; scheduleTmdbIncremental(); }
+  } finally {
+    syncState.running = false; scheduleTmdbIncremental();
+    try {
+      db.prepare('DELETE FROM detail_cache WHERE fetched_at<?').run(Date.now() - 7 * 86400000);
+      db.prepare('DELETE FROM sessions WHERE expires_at<=?').run(Date.now());
+    } catch (e) { console.error('[db] 清理过期数据失败:', e.message); }
+  }
   return total;
 }
 function syncStatus() {
@@ -1484,6 +1475,11 @@ function queryLocal({ libType, genreType, search, year, types, filters = [], uid
     }
   }
   const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  if (!tmdbTvIndex.size) {
+    const plain = clause.replace(/\bi\./g, '');
+    const rows = db.prepare(`SELECT json, first_seen_at FROM items ${plain} ORDER BY ${orderClause(sortBy, sortOrder)} LIMIT ? OFFSET ?`).all(...args, limit, start);
+    return { list: rows.map(rowToVod), total: localCount(plain, args) };
+  }
   /* 先按查询命中的候选集合并同库同 TMDB 的多季，再分页，TotalRecordCount 也按合并后的
      组数统计；否则一页里多季被合并后数量变少、总数仍是原始行数，翻页会重复或空页。
      分组键包含 type_id_1：同一部剧若同时出现在不同库，各库仍保留自己的条目和父目录。 */
@@ -1495,8 +1491,13 @@ function queryLocal({ libType, genreType, search, year, types, filters = [], uid
         THEN CASE WHEN COALESCE(m.season, 0) > 0 THEN m.season ELSE 1 END
         ELSE 0 END AS merge_season
     FROM items i LEFT JOIN tmdb_matches m ON m.vod_id=i.vod_id ${clause}`;
-  const total = Number(db.prepare(`WITH filtered AS (${filtered})
-    SELECT COUNT(DISTINCT merge_key) c FROM filtered`).get(...args).c) || 0;
+  const totalKey = 'merged:' + clause + JSON.stringify(args);
+  let total = countCache.get(totalKey);
+  if (total === undefined) {
+    total = Number(db.prepare(`WITH filtered AS (${filtered}) SELECT COUNT(DISTINCT merge_key) c FROM filtered`).get(...args).c) || 0;
+    if (countCache.size > 500) countCache.clear();
+    countCache.set(totalKey, total);
+  }
   const rows = db.prepare(`WITH filtered AS (${filtered}),
     ranked AS (
       SELECT vod_id, ROW_NUMBER() OVER (PARTITION BY merge_key ORDER BY merge_season ASC, vod_id ASC) rn
@@ -1911,8 +1912,14 @@ const queryResult = (items, total, start) => ({
 /* ---------------- HTTP plumbing ---------------- */
 function send(res, status, body, type) {
   if (body == null) { res.writeHead(status); return res.end(); }
-  const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
-  res.writeHead(status, { 'Content-Type': type || 'application/json; charset=utf-8', 'Content-Length': buf.length });
+  let buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+  const headers = { 'Content-Type': type || 'application/json; charset=utf-8', Vary: 'Accept-Encoding' };
+  if (buf.length > 1024 && /\bgzip\b/.test((res.req && res.req.headers['accept-encoding']) || '')) {
+    buf = zlib.gzipSync(buf, { level: 4 });
+    headers['Content-Encoding'] = 'gzip';
+  }
+  headers['Content-Length'] = buf.length;
+  res.writeHead(status, headers);
   res.end(buf);
 }
 function isPrivateIp(ip) {
@@ -2450,529 +2457,7 @@ async function itemById(id, uid, maxAgeMin) {
 
 
 /* ---------------- admin panel (ip:port/ or /panel) ---------------- */
-const PANEL_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#f2f2f7"><title>FAKEMBY · 管理面板</title>
-<style>
-:root{color-scheme:light;--bg:#f6f5f2;--side:#efede8;--panel:#fff;--soft:#f1efea;--line:#e3e0d8;--txt:#1b1a17;--sub:#5c5950;--dim:#8a867b;--acc:#b86e00;--on:#fff;--tint:#b86e0017;--ok:#1f7a4d;--warn:#a85b00;--err:#c0362c}
-@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111214;--side:#161719;--panel:#1a1c1f;--soft:#24262a;--line:#2d3035;--txt:#ecebe7;--sub:#b4b2ab;--dim:#85837d;--acc:#f2a93b;--on:#1c1305;--tint:#f2a93b1f;--ok:#55c58a;--warn:#f2a93b;--err:#ff7b6e}}
-*{box-sizing:border-box;margin:0;padding:0}[hidden]{display:none!important}
-body{background:var(--bg);color:var(--txt);font:14px/1.55 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-button,input{font:inherit;color:inherit}button{cursor:pointer}button:disabled{opacity:.4;cursor:default}
-svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-h1{font-size:19px}h2{font-size:14px}code{font-family:ui-monospace,Menlo,monospace;font-size:12.5px}
-.shell{display:grid;grid-template-columns:210px minmax(0,1fr);min-height:100vh}
-.side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:22px;padding:20px 12px;background:var(--side);border-right:1px solid var(--line)}
-.brand,.login-brand{display:flex;align-items:center;gap:10px;padding:0 8px;font-weight:800;letter-spacing:1px}
-.brand-mark{display:grid;place-items:center;width:30px;height:30px;border-radius:8px;background:var(--acc);color:var(--on)}.brand-mark svg{fill:currentColor;stroke:none;width:14px}
-.brand-sub{display:none}
-.nav{display:flex;flex-direction:column;gap:2px}.nav a{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;color:var(--sub);text-decoration:none}
-.nav a:hover{background:var(--soft)}.nav a.on{background:var(--tint);color:var(--acc);font-weight:700}.nav a.dot::after{content:"";width:6px;height:6px;border-radius:9px;background:var(--err);margin-left:auto}
-.side-foot{margin-top:auto;display:flex;align-items:center;justify-content:space-between;padding:0 8px}
-.conn{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--sub)}.conn i{width:7px;height:7px;border-radius:9px;background:var(--ok)}.conn.warn i{background:var(--warn)}
-main{width:100%;max-width:980px;padding:0 28px 40px}
-.head{display:flex;justify-content:space-between;align-items:center;min-height:68px}
-.view{display:none}.view.on{display:block}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:14px}
-.card-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.card-title>div{min-width:0}.card-ico{display:none}
-.card-sub,.hint,.user-meta,.device-meta,.tmdb-result-meta,.tmdb-switch-copy small{color:var(--dim);font-size:12px}.hint{margin-top:10px}
-.tag{padding:2px 9px;border-radius:99px;background:var(--soft);color:var(--sub);font-size:11.5px;white-space:nowrap}.tag.ok{color:var(--ok)}.tag.warn{color:var(--warn)}.tag.err{color:var(--err)}
-.nums{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:14px}
-.nums div{background:var(--panel);padding:16px 18px}.nums b{display:block;font-size:26px;font-variant-numeric:tabular-nums;line-height:1.3}.nums span{color:var(--dim);font-size:12px}
-.addr{display:flex;align-items:center;justify-content:space-between;gap:12px}.addr code{display:block;font-size:15px;overflow-wrap:anywhere}
-.lib-list{margin-top:8px}.lib-row{display:grid;grid-template-columns:1fr 90px 110px 150px;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
-.lib-head{color:var(--dim);font-size:12px;border:0}.lib-count,.lib-watermark{text-align:right;font-variant-numeric:tabular-nums}.lib-watermark{color:var(--dim);font-size:12px}
-.lib-name i{display:block;height:3px;margin-top:5px;border-radius:3px;background:var(--acc);min-width:3px}
-.setting-row,.form-grid,.tmdb-search{display:flex;gap:10px;align-items:flex-end;margin-top:14px;flex-wrap:wrap}
-.field{flex:1;min-width:170px;display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--sub)}
-input{height:38px;width:100%;padding:0 11px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:14px}input:focus{outline:2px solid var(--acc);border-color:transparent}
-.btn,.ghost,.danger{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 15px;border-radius:8px;border:1px solid var(--line);background:none;font-weight:600;font-size:13px;white-space:nowrap}
-.btn{background:var(--acc);border-color:var(--acc);color:var(--on)}.ghost:hover{background:var(--soft)}.danger{color:var(--err)}.sm{min-height:30px;padding:0 10px;font-size:12px}
-.icon-btn,.link-btn{background:none;border:0;color:var(--dim)}
-.form-msg,.err{font-size:12px;margin-top:6px;color:var(--dim)}.err,.form-msg.err{color:var(--err)}.form-msg.ok{color:var(--ok)}
-.user-list{margin-top:10px}.user-row,.device-row,.tmdb-result{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--line);flex-wrap:wrap}
-.user-main{display:flex;gap:10px;align-items:center}.avatar{width:32px;height:32px;display:grid;place-items:center;border-radius:99px;background:var(--tint);color:var(--acc);font-weight:700}
-.user-actions,.device-actions,.tmdb-result-actions,.upd-actions,.tmdb-actions,.modal-actions{display:flex;gap:8px;flex-wrap:wrap}.upd-actions,.tmdb-actions{margin-top:12px}.modal-actions{justify-content:flex-end;margin-top:16px}
-.empty{padding:20px;text-align:center;color:var(--dim)}
-.tmdb-switch-row{display:flex;justify-content:space-between;align-items:center;margin-top:14px;gap:12px}.tmdb-switch-copy b,.tmdb-switch-copy small{display:block}.tmdb-switch-row input{width:18px;height:18px;accent-color:var(--acc)}
-.tmdb-meter{margin-top:14px}.tmdb-meter-head,.tmdb-state,.upd-status{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--sub);margin-top:8px}
-.tmdb-bar,.upd-bar{height:6px;margin-top:8px;background:var(--soft);border-radius:9px;overflow:hidden}.tmdb-bar i,.upd-bar i{display:block;height:100%;background:var(--acc)}.upd-bar.ok i{background:var(--ok)}.upd-bar.err i{background:var(--err)}
-.tmdb-failed-list{max-height:260px;overflow:auto}.upd-top,.upd-changelog{margin-top:12px;color:var(--sub);font-size:12px}
-.upd-log,.upd-changelog pre{margin-top:10px;padding:12px;max-height:180px;overflow:auto;border-radius:8px;background:var(--bg);color:var(--sub);font:12px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all}
-#logBox{max-height:420px!important}.check{display:flex;gap:6px;align-items:center;margin-left:auto;font-size:12px;color:var(--sub)}.check input{width:auto;height:auto}
-.spinner,.upd-mini-spin{display:inline-block;width:13px;height:13px;border:2px solid var(--line);border-top-color:var(--acc);border-radius:9px;animation:s .8s linear infinite}@keyframes s{to{transform:rotate(360deg)}}
-.boot,.login-wrap{min-height:100vh;display:grid;place-items:center;padding:20px}
-.login-card,.modal-card{width:min(100%,400px);background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px}.login-card h1{margin:20px 0 4px}.login-desc,.modal-card p{color:var(--sub);font-size:12.5px}.login-form{margin-top:16px}.login-btn{width:100%;margin-top:12px}.login-foot{display:none}
-.modal-mask{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:20px;background:#0008}.modal-card .field{margin-top:12px}
-.toast{position:fixed;left:50%;bottom:80px;transform:translateX(-50%);padding:9px 16px;border-radius:8px;background:var(--txt);color:var(--bg);opacity:0;pointer-events:none;z-index:30}.toast.show{opacity:1}
-@media(max-width:700px){.shell{display:block}.side{position:static;height:auto;flex-direction:row;justify-content:space-between;padding:10px 8px;border:0;border-bottom:1px solid var(--line)}
-.side-foot{margin:0;gap:12px}.nav{position:fixed;z-index:10;left:0;right:0;bottom:0;flex-direction:row;background:var(--side);border-top:1px solid var(--line);padding:6px 6px calc(6px + env(safe-area-inset-bottom))}.nav a{flex:1;flex-direction:column;gap:2px;font-size:11px;padding:6px}.nav a.dot::after{position:absolute;margin:0 0 0 30px}
-main{padding:0 12px 90px}.nums div{padding:12px}.nums b{font-size:19px}.lib-row{grid-template-columns:1fr 70px 80px}.lib-watermark{display:none}}
-</style></head>
-<body><div class="app" id="app"><div class="boot"><span class="spinner"></span>加载中…</div></div>
-<script>
-var app=document.getElementById('app');
-var state=null;
-var tmdbQuery='', tmdbResults=[], tmdbSearched=false;
-var ICO={
- play:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
- sync:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/></svg>',
- server:'<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg>',
- users:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
- plus:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
-  tmdb:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8M12 8v8"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2"/></svg>',
- logout:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M21 19V5a2 2 0 0 0-2-2h-6"/></svg>'
-};
-function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-function fmt(n){return Number(n||0).toLocaleString('zh-CN');}
-function when(v){if(!v)return '未完成';var d=new Date(v);return isNaN(d.getTime())?String(v):d.toLocaleString('zh-CN');}
-async function api(path,opts){
-  opts=opts||{};
-  var r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'},credentials:'same-origin'},opts));
-  var d={};try{d=await r.json();}catch(e){}
-  if(!r.ok)throw new Error(d.ErrorMessage||('HTTP '+r.status));
-  return d;
-}
-function loginView(msg){
-  app.innerHTML='<div class="login-wrap"><div class="login-card">'+
-    '<div class="login-brand"><span class="brand-mark">'+ICO.play+'</span><span class="brand-copy"><span class="brand-title">FAKEMBY</span><span class="brand-sub">EMBY GATEWAY</span></span></div>'+
-    '<h1>管理面板</h1><p class="login-desc">输入部署时设置的面板管理密码。它不是 Emby 播放账号密码。</p>'+
-    '<form class="login-form" onsubmit="doLogin(event)"><label class="field"><span>面板管理密码</span><input id="pw" type="password" autocomplete="current-password" placeholder="输入管理密码" required autofocus></label>'+
-    '<button class="btn login-btn" id="loginBtn" type="submit">进入面板</button></form>'+
-    '<p class="err" id="loginErr">'+esc(msg||'')+'</p><p class="login-foot">本地媒体库 · 多账号 · 同步管理</p></div></div>';
-}
-async function doLogin(e){
-  if(e)e.preventDefault();
-  var pw=document.getElementById('pw');var btn=document.getElementById('loginBtn');
-  btn.disabled=true;btn.textContent='验证中…';
-  try{await api('/panel/api/login',{method:'POST',body:JSON.stringify({password:pw.value})});await main();}
-  catch(ex){loginView(ex.message||'登录失败');}
-}
-function statCard(label,value,foot,id,badge){
-  return '<div class="stat">'+(badge?'<span class="stat-badge">'+badge+'</span>':'')+'<div class="stat-label">'+label+'</div><div class="stat-value"'+(id?' id="'+id+'"':'')+'>'+value+'</div><div class="stat-foot">'+foot+'</div></div>';
-}
-function tmdbTypeLabel(type){return ({1:'电影',2:'连续剧',3:'综艺',4:'动漫'})[Number(type)]||'';}
-function tmdbCard(t){
-  t=t||{};var full=t.full||{},inc=t.incremental||{};
-  var enabled=!!t.enabled,keySet=!!t.keySet;
-  var eligible=Number(t.eligible||0),matched=Number(t.matched||0);
-  var pct=eligible?Math.min(100,Math.round(matched*100/eligible)):0;
-  var running=!!full.running,done=!!full.done,started=!!full.started;
-  var tag=enabled?(running?'全量匹配中':(keySet?'已开启':'缺少 Key')):'未开启';
-  var tagClass=!enabled?'':(running?'warn':(keySet?'ok':'err'));
-  var fullTotal=Number(full.total||eligible)||0;
-  var fullLabel=running?'全量匹配中':(done?'全量已完成':(started?'全量已暂停':'全量未开始'));
-  var fullDetail=running?('已处理 '+fmt(full.processed||0)+(fullTotal?' / '+fmt(fullTotal):'')):(done?'新入库和旧库都已跑过一遍':(started?'上次中断在全量游标处':'开启后从新入库倒序开始'));
-  var startLabel=running?'匹配中…':(done?'重新全量':(started?'继续全量':'开始全量'));
-  var failed=Number(t.failedCount||0),retry=t.retry||{},retryRunning=!!retry.running;
-  var err=full.error||inc.error||retry.error||'';
-  return '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.tmdb+'</span><div><h2>TMDB 聚合匹配</h2><p class="card-sub">为电影、连续剧、动漫、综艺写入 TMDB ID，Forward / Rex 才能按作品聚合</p></div></div><span class="tag '+tagClass+'">'+tag+'</span></div>'+
-    '<label class="tmdb-switch-row"><span class="tmdb-switch-copy"><b>开启 TMDB 聚合匹配</b><small>关闭后不再向播放器输出 Tmdb，但已保存的匹配不会删除</small></span><input id="tmdbToggle" type="checkbox" '+(enabled?'checked':'')+' onchange="toggleTmdb(this.checked)"><span class="tmdb-switch"></span></label>'+
-    '<form class="setting-row" onsubmit="saveTmdbKey(event)"><label class="field"><span>TMDB API Key</span><input id="tmdbKey" type="password" autocomplete="off" placeholder="'+(keySet?'已配置，留空不修改':'填写 v3 API Key 或 v4 Read Token')+'"></label><button class="btn" id="tmdbKeyBtn" type="submit">保存 Key</button></form>'+
-    '<p class="hint">Key 加密保存在本机，不回显。首次开启自动全量匹配，之后只补新增条目。</p>'+
-    (!enabled?(err?'<p class="form-msg err">'+esc(err)+'</p>':'')+'</section>':
-    '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已匹配 <b>'+fmt(matched)+'</b> / '+fmt(eligible)+' 条</span><span>'+pct+'%</span></div><div class="tmdb-bar"><i style="width:'+pct+'%"></i></div></div>'+
-    '<div class="tmdb-state"><span>'+fullLabel+' · '+fullDetail+'</span><span>'+(running&&full.current?'正在：'+esc(full.current):'')+'</span></div>'+
-    '<div class="tmdb-actions"><button class="btn" type="button" onclick="startTmdbFull()" '+(running||!enabled?'disabled':'')+'>'+startLabel+'</button><button class="ghost" type="button" onclick="stopTmdbFull()" '+(running?'':'disabled')+'>停止全量</button><button class="ghost" type="button" onclick="retryTmdbFailed()" '+(retryRunning||!enabled||!keySet||failed<=0?'disabled':'')+'>'+(retryRunning?'重试中 '+fmt(retry.processed||0)+'/'+fmt(retry.total||failed):'重试失败项 '+fmt(failed))+'</button>'+(retryRunning?'<button class="ghost" type="button" onclick="stopTmdbRetry()">停止重试</button>':'')+'<button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
-    (failed>0||retryRunning?'<div class="tmdb-state"><span>待重试 <b>'+fmt(failed)+'</b> 条'+(retryRunning?' · 重试已处理 '+fmt(retry.processed||0)+'，成功 '+fmt(retry.matched||0):'')+'</span><span>'+(retry.current?'正在：'+esc(retry.current):'')+'</span></div>':'')+
-    (failed>0&&(t.failedItems||[]).length?'<div class="tmdb-results tmdb-failed-list">'+(t.failedItems||[]).map(function(it){
-      return '<div class="tmdb-result"><div class="tmdb-result-main"><div class="tmdb-result-name">'+esc(it.name)+'</div><div class="tmdb-result-meta">'+esc(it.error||'未匹配')+' · 已试 '+fmt(it.attempts||1)+' 次</div></div><div class="tmdb-result-actions"><button class="ghost sm" type="button" onclick="retryTmdbOne('+Number(it.vodId)+',this)" '+(retryRunning||!enabled||!keySet?'disabled':'')+'>重试</button></div></div>';
-    }).join('')+'</div>':'')+
-    (err?'<p class="form-msg err">'+esc(err)+'</p>':'')+
-    '<form class="tmdb-search" onsubmit="searchTmdb(event)"><label class="field"><span>搜索本地库并单独匹配</span><input id="tmdbSearch" value="'+esc(tmdbQuery)+'" placeholder="输入电影 / 剧集名称" autocomplete="off"></label><button class="btn" type="submit" id="tmdbSearchBtn">搜索</button></form>'+
-    '<div class="tmdb-results" id="tmdbResults"></div>'+
-    '<p class="hint">匹配有误时点「指定 ID」修正。</p></section>');
-}
-function renderTmdbResults(items){
-  var box=document.getElementById('tmdbResults');if(!box)return;
-  items=items||[];
-  if(!items.length){box.innerHTML='<div class="empty">'+(tmdbSearched?'没有搜到，换个关键词试试':'搜索后会在这里显示结果')+'</div>';return;}
-  var enabled=!!(state&&state.tmdb&&state.tmdb.enabled);
-  box.innerHTML=items.map(function(it){
-    var cur=it.current;
-    var curText=cur?('TMDB '+esc(cur.tmdbId)+' · '+(cur.source==='manual'?'手动':'自动')):'未匹配';
-    return '<div class="tmdb-result"><div class="tmdb-result-main"><div class="tmdb-result-name">'+esc(it.name)+'</div><div class="tmdb-result-meta">'+esc(it.typeName||tmdbTypeLabel(it.type))+' · '+esc(it.year||'—')+' · '+curText+'</div></div><div class="tmdb-result-actions"><button class="ghost sm js-tmdb-auto" type="button" data-id="'+esc(it.vodId)+'" data-name="'+esc(it.name)+'" '+(enabled?'':'disabled')+'>自动匹配</button><button class="ghost sm js-tmdb-manual" type="button" data-id="'+esc(it.vodId)+'" data-name="'+esc(it.name)+'" '+(enabled?'':'disabled')+'>'+(cur?'改 ID':'指定 ID')+'</button>'+(cur?'<button class="danger sm js-tmdb-clear" type="button" data-id="'+esc(it.vodId)+'" data-name="'+esc(it.name)+'">清除</button>':'')+'</div></div>';
-  }).join('');
-  document.querySelectorAll('.js-tmdb-auto').forEach(function(btn){btn.addEventListener('click',function(){autoTmdb(btn.dataset.id,btn.dataset.name,btn);});});
-  document.querySelectorAll('.js-tmdb-manual').forEach(function(btn){btn.addEventListener('click',function(){manualTmdb(btn.dataset.id,btn.dataset.name);});});
-  document.querySelectorAll('.js-tmdb-clear').forEach(function(btn){btn.addEventListener('click',function(){clearTmdb(btn.dataset.id,btn.dataset.name);});});
-}
-function updateTmdbResult(vodId,match){
-  for(var i=0;i<tmdbResults.length;i++)if(Number(tmdbResults[i].vodId)===Number(vodId)){
-    if(match)tmdbResults[i].current={tmdbId:String(match.tmdbId),mediaType:match.mediaType,season:match.season,source:match.source||'auto',title:match.title||''};
-    else tmdbResults[i].current=null;
-    break;
-  }
-}
-async function saveTmdbKey(e){
-  e.preventDefault();
-  var input=document.getElementById('tmdbKey'),btn=document.getElementById('tmdbKeyBtn');
-  var key=input?input.value.trim():'';
-  if(!key){toast('请先填写 TMDB API Key','err');if(input)input.focus();return;}
-  btn.disabled=true;btn.textContent='验证中…';
-  try{await api('/panel/api/tmdb/config',{method:'POST',body:JSON.stringify({apiKey:key})});await main();toast('TMDB API Key 已保存','ok');}
-  catch(ex){toast(ex.message,'err');btn.disabled=false;btn.textContent='保存 Key';}
-}
-async function toggleTmdb(checked){
-  var input=document.getElementById('tmdbKey');
-  var key=input?input.value.trim():'';
-  try{var body={enabled:!!checked};if(checked&&key)body.apiKey=key;await api('/panel/api/tmdb/config',{method:'POST',body:JSON.stringify(body)});await main();toast(checked?'TMDB 聚合匹配已开启':'TMDB 聚合匹配已关闭',checked?'ok':'');}
-  catch(ex){toast(ex.message,'err');await main();}
-}
-async function retryTmdbOne(vodId,btn){
-  if(btn){btn.disabled=true;btn.textContent='重试中…';}
-  try{
-    var d=await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId)})});
-    toast('已匹配 TMDB '+d.match.tmdbId,'ok');await main();
-  }catch(ex){toast(ex.message,'err');if(btn){btn.disabled=false;btn.textContent='重试';}await main();}
-}
-async function retryTmdbFailed(){
-  try{await api('/panel/api/tmdb/failed/retry',{method:'POST',body:'{}'});toast('已开始重试失败条目','ok');await main();setTimeout(main,2500);}
-  catch(ex){toast(ex.message,'err');}
-}
-async function stopTmdbRetry(){
-  try{await api('/panel/api/tmdb/failed/stop',{method:'POST',body:'{}'});toast('已请求停止重试','ok');await main();}
-  catch(ex){toast(ex.message,'err');}
-}
-async function startTmdbFull(){
-  var full=(state&&state.tmdb&&state.tmdb.full)||{};
-  try{await api('/panel/api/tmdb/full/start',{method:'POST',body:JSON.stringify({reset:!!full.done})});await main();toast(full.done?'已重新开始全量匹配':'全量匹配已启动','ok');}
-  catch(ex){toast(ex.message,'err');}
-}
-async function stopTmdbFull(){
-  try{await api('/panel/api/tmdb/full/stop',{method:'POST'});toast('已请求停止全量，当前条目处理完就停','ok');await main();}
-  catch(ex){toast(ex.message,'err');}
-}
-async function searchTmdb(e){
-  e.preventDefault();
-  var input=document.getElementById('tmdbSearch'),btn=document.getElementById('tmdbSearchBtn');
-  var q=input?input.value.trim():'';
-  tmdbQuery=q;
-  if(!q){tmdbResults=[];tmdbSearched=false;renderTmdbResults(tmdbResults);return;}
-  btn.disabled=true;btn.textContent='搜索中…';
-  try{var d=await api('/panel/api/tmdb/search?q='+encodeURIComponent(q));tmdbResults=d.items||[];tmdbSearched=true;renderTmdbResults(tmdbResults);}
-  catch(ex){toast(ex.message,'err');if(input)input.focus();}
-  finally{btn.disabled=false;btn.textContent='搜索';}
-}
-async function autoTmdb(vodId,name,btn){
-  if(btn){btn.disabled=true;btn.textContent='匹配中…';}
-  try{
-    var d=await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId)})});
-    updateTmdbResult(vodId,d.match);await main();toast('「'+(name||'')+'」已匹配 TMDB '+d.match.tmdbId,'ok');
-  }catch(ex){toast(ex.message,'err');if(btn){btn.disabled=false;btn.textContent='自动匹配';}}
-}
-async function manualTmdb(vodId,name){
-  var id=await openModal({title:'指定 TMDB ID',desc:'为「'+(name||'')+'」填写 TMDB 数字 ID。会自动判断电影或剧集；填错可重新修改。',input:true,inputType:'text',label:'TMDB ID',placeholder:'例如 12345',emptyMsg:'TMDB ID 不能为空',okText:'匹配'});
-  if(id===null)return;
-  try{
-    var d=await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId),tmdbId:String(id).trim()})});
-    updateTmdbResult(vodId,d.match);await main();toast('已指定 TMDB '+d.match.tmdbId,'ok');
-  }catch(ex){toast(ex.message,'err');}
-}
-async function clearTmdb(vodId,name){
-  var ok=await openModal({title:'清除 TMDB 匹配',desc:'清除「'+(name||'')+'」的 TMDB ID 后，它不会再参与 Forward / Rex 聚合。',okText:'清除',danger:true});
-  if(!ok)return;
-  try{await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId),clear:true})});updateTmdbResult(vodId,null);await main();toast('已清除 TMDB 匹配','ok');}
-  catch(ex){toast(ex.message,'err');}
-}
-var updState=null,updTimer=null,updPolling=false;
-function stopUpdTimer(){if(updTimer){clearInterval(updTimer);updTimer=null;}}
-function renderUpdateCard(u){
-  var box=document.getElementById('updateCardBody');if(!box)return;
-  u=u||{};updState=u;
-  var running=!!u.running,ok=u.ok,pct=Math.max(0,Math.min(100,Number(u.percent||0)));
-  var available=!!u.available&&!running;
-  var cls=running?'running':(ok===true?'ok':(ok===false?'err':''));
-  var tag=running?('更新中 '+pct+'%'):(ok===true?'已更新':(ok===false?(u.rolledBack?'已回滚':'更新失败'):(available?'有新版':(u.latest?'已是最新':'未检查'))));
-  var tagCls=running?'warn':(ok===true?'ok':(ok===false?'err':(available?'warn':'')));
-  var msg=u.message||(running?'正在更新…':(ok===true?'更新成功':(ok===false?'更新失败':(u.checkError?'检查更新失败':(available?'发现新版本，可以更新':(u.latest?'当前已是最新版本':'点击检查更新获取最新版本'))))));
-  var ver='当前版本 <b>v'+esc(u.current||state&&state.version||'--')+'</b>';
-  if(u.latest)ver+=' · 最新版本 <b>v'+esc(u.latest)+'</b>';
-  if(u.checkedAt)ver+=' · 检查于 '+esc(when(new Date(u.checkedAt).toISOString()));
-  if(u.checkError)ver+=' · <span style="color:var(--err)">检查失败：'+esc(u.checkError)+'</span>';
-  var logs=(u.log||[]).slice(-30);
-  var html='<div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>在线更新</h2><p class="card-sub">从 GitHub 拉取新版本</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
-    '<div class="upd-top"><div class="upd-ver">'+ver+'</div></div>'+
-    (cls?'<div class="upd-bar '+cls+'"><i style="width:'+pct+'%"></i></div>':'')+
-    '<div class="upd-status"><span class="upd-msg">'+(running?'<span class="upd-mini-spin"></span>':'')+esc(msg)+'</span><span class="upd-pct">'+(running||ok===true||ok===false?pct+'%':'')+'</span></div>'+
-    '<div class="upd-actions">'+
-      '<button class="ghost" id="updCheckBtn" type="button" onclick="checkUpdate()" '+(running?'disabled':'')+'>检查更新</button>'+
-      (running||available?'<button class="btn" id="updStartBtn" type="button" onclick="startUpdate(false)" '+(running?'disabled':'')+'>'+(running?'更新中…':'立即更新 v'+esc(u.latest))+'</button>':'')+
-      (!running&&u.latest&&!available?'<button class="ghost" type="button" onclick="startUpdate(true)">重装最新版</button>':'')+
-    '</div>'+
-    (u.changelog?'<details class="upd-changelog"><summary>查看更新日志</summary><pre>'+esc(u.changelog)+'</pre></details>':'')+
-    '<pre class="upd-log" id="updLog"'+(logs.length?'':' hidden')+'>'+esc(logs.join('\\n'))+'</pre>'+
-    '<p class="hint">更新在后台执行，可关闭页面；失败自动回滚。</p>';
-  box.innerHTML=html;
-  var tab=document.querySelector('[data-tab="system"]');if(tab)tab.classList.toggle('dot',available);
-  initCollapse();
-}
-async function pollUpdate(){
-  if(updPolling)return;updPolling=true;
-  try{
-    var u=await api('/panel/api/version');
-    if(state)state.update=u;renderUpdateCard(u);
-    if(u.running){try{localStorage.setItem('fakemby_update_pending','1');}catch(e){}}
-    else{
-      stopUpdTimer();try{localStorage.removeItem('fakemby_update_pending');}catch(e){}
-      if(u.ok===false)toast(u.message||'更新失败','err');
-    }
-  }catch(e){
-    if(updState&&updState.running)renderUpdateCard(Object.assign({},updState,{message:'服务正在重启，等待恢复后自动显示最新进度…'}));
-  }finally{updPolling=false;}
-}
-function ensureUpdatePoll(){
-  if(!updTimer)updTimer=setInterval(pollUpdate,1000);
-  pollUpdate();
-}
-async function checkUpdate(){
-  if(updState&&updState.running)return;
-  var btn=document.getElementById('updCheckBtn');
-  if(btn){btn.disabled=true;btn.innerHTML='<span class="upd-mini-spin"></span> 检查中…';}
-  try{
-    var u=await api('/panel/api/version?check=1');
-    if(state)state.update=u;renderUpdateCard(u);
-    toast(u.checkError?'检查失败：'+u.checkError:(u.available?'发现新版本 v'+u.latest:'已是最新版本'),u.checkError?'err':'ok');
-    if(u.running)ensureUpdatePoll();
-  }catch(e){toast(e.message||'检查失败','err');renderUpdateCard(updState||{});}
-}
-async function startUpdate(force){
-  if(updState&&updState.running)return;
-  if(!force){
-    var ok=await openModal({title:'在线更新 FAKEMBY？',desc:'将下载最新版本并在后台重启服务。更新期间面板和播放器会短暂断开；可以关闭页面或锁屏，回来后自动显示真实进度，失败会自动回滚。',okText:'开始更新'});
-    if(!ok)return;
-  }
-  try{localStorage.setItem('fakemby_update_pending','1');}catch(e){}
-  var btn=document.getElementById('updStartBtn');
-  if(btn){btn.disabled=true;btn.innerHTML='<span class="upd-mini-spin"></span> 启动中…';}
-  try{
-    var u=await api('/panel/api/update',{method:'POST',body:JSON.stringify({force:!!force})});
-    if(state)state.update=u;renderUpdateCard(u);ensureUpdatePoll();toast('已开始后台更新','ok');
-  }catch(e){
-    try{localStorage.removeItem('fakemby_update_pending');}catch(_){}
-    toast(e.message||'启动更新失败','err');renderUpdateCard(updState||{});
-  }
-}
-function autoCheckUpdate(){
-  if(updState&&updState.running)return;
-  var ts=Number(updState&&updState.checkedAt||0);
-  if(!updState||!ts||Date.now()-ts>6*3600000){
-    api('/panel/api/version?check=1').then(function(u){if(state)state.update=u;renderUpdateCard(u);if(u.running)ensureUpdatePoll();}).catch(function(){});
-  }
-}
-async function openDevices(userId,name){
-  try{
-    var d=await api('/panel/api/sessions');
-    var rows=(d.items||[]).filter(function(s){return s.userId===userId;});
-    document.getElementById('devicesTitle').textContent='登录设备 · '+(name||'');
-    document.getElementById('devicesBody').innerHTML=(rows.length?rows.map(function(s){
-      var meta=[s.client||'未知客户端',s.deviceName||'',s.ip||'',s.lastSeenAt?'最近活跃 '+when(new Date(s.lastSeenAt).toISOString()):'',s.expiresAt?'到期 '+when(new Date(s.expiresAt).toISOString()):''].filter(Boolean).join(' · ');
-      return '<div class="device-row"><div class="device-main"><div class="device-name">'+esc(s.deviceName||s.client||'未知设备')+'</div><div class="device-meta">'+esc(meta)+'</div></div><div class="device-actions"><button class="danger sm js-kick-one" type="button" data-id="'+esc(s.id)+'">踢下线</button></div></div>';
-    }).join(''):'<div class="empty">没有新版登录会话（旧版播放器凭证可通过下方“全部踢下线”失效）</div>')+
-      '<div class="modal-actions" style="justify-content:space-between"><button class="danger" type="button" id="devicesKickAll">全部踢下线</button><button class="ghost" type="button" id="devicesCloseBtn">关闭</button></div>';
-    document.getElementById('devicesMask').hidden=false;
-    document.querySelectorAll('.js-kick-one').forEach(function(btn){btn.addEventListener('click',async function(){
-      btn.disabled=true;
-      try{await api('/panel/api/sessions/'+encodeURIComponent(btn.dataset.id),{method:'DELETE'});toast('已踢下线','ok');openDevices(userId,name);main();}
-      catch(ex){toast(ex.message,'err');btn.disabled=false;}
-    });});
-    document.getElementById('devicesCloseBtn').onclick=function(){document.getElementById('devicesMask').hidden=true;};
-    document.getElementById('devicesKickAll').onclick=async function(){
-      if(!window.confirm('确定让「'+(name||'')+'」的所有设备（含旧版登录凭证）全部下线？'))return;
-      try{var r=await api('/panel/api/users/'+encodeURIComponent(userId)+'/sessions',{method:'DELETE'});document.getElementById('devicesMask').hidden=true;toast('已踢下线 '+(r.revoked||0)+' 个会话，旧凭证同时失效','ok');main();}
-      catch(ex){toast(ex.message,'err');}
-    };
-  }catch(ex){toast(ex.message,'err');}
-}
-document.addEventListener('visibilitychange',function(){
-  if(document.hidden)return;
-  var pending=false;try{pending=localStorage.getItem('fakemby_update_pending')==='1';}catch(e){}
-  if(pending||(updState&&updState.running))ensureUpdatePoll();
-});
-async function main(){
-  var st;
-  try{st=await api('/panel/api/status');}catch(e){return loginView(e.message==='请先登录面板'?'':(e.message||''));}
-  state=st;
-  var libs=Object.entries(st.sync.libraries||{});
-  var running=!!st.sync.running;
-  var total=fmt(st.sync.totalItems);
-  var syncErr=!running&&st.sync.lastStats&&st.sync.lastStats.error||'';
-  var allDone=libs.every(function(p){return p[1]&&p[1].fullSyncDone;});
-  var syncTag=running?'同步进行中':(syncErr?'同步失败':(allDone?'已就绪':'未完成'));
-  var syncCls=syncErr?'err':(running||!allDone?'warn':'ok');
-  var last=esc(when(st.sync.lastSyncAt));
-  var max=Math.max.apply(null,[1].concat(libs.map(function(p){return p[1].count||0;})));
-  var libRows=libs.map(function(p){
-    var l=p[1],done=l.fullSyncDone;
-    return '<div class="lib-row"><span class="lib-name">'+esc(p[0])+'<i style="width:'+Math.round((l.count||0)*100/max)+'%"></i></span><span class="lib-count">'+fmt(l.count)+'</span><span><span class="tag '+(done?'ok':'warn')+'">'+(done?'已全量':(l.nextPage||1)+'/'+(l.pagecount||'?'))+'</span></span><span class="lib-watermark">'+esc(l.watermark||'—')+'</span></div>';
-  }).join('');
-  var users=(st.users||[]).map(function(u){
-    var initial=(u.username||'?').slice(0,1).toUpperCase();
-    return '<div class="user-row"><div class="user-main"><span class="avatar">'+esc(initial)+'</span><div class="user-copy"><div class="user-name">'+esc(u.username)+'</div><div class="user-meta">创建于 '+esc(when(u.created_at))+' · '+(Number(u.sessions||0)?fmt(u.sessions)+' 个活跃登录设备':'无新版登录会话')+'</div></div></div><div class="user-actions"><button class="ghost sm js-devices" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">设备</button><button class="ghost sm js-reset" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">改密码</button><button class="danger sm js-del" type="button" data-id="'+esc(u.id)+'" data-name="'+esc(u.username)+'">删除</button></div></div>';
-  }).join('');
-  var today=st.sync.today||{added:0,updated:0};
-  var addr=location.origin;
-  function card(title,sub,extra,body){return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>'+title+'</h2><p class="card-sub">'+sub+'</p></div></div>'+extra+'</div>'+body+'</section>';}
-  function view(id,title,body){return '<div class="view" data-view="'+id+'"><div class="head"><h1>'+title+'</h1>'+(id==='home'?'<button class="btn js-sync" type="button" onclick="runSync()" '+(running?'disabled':'')+'>'+ICO.sync+(running?'同步中…':'立即同步')+'</button>':'')+'</div>'+body+'</div>';}
-  var icons={home:ICO.server,tmdb:ICO.tmdb,users:ICO.users,system:ICO.sync};
-  var keep={};['nu','np','tmdbKey'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});
-  app.innerHTML='<div class="shell"><aside class="side"><div class="brand"><span class="brand-mark">'+ICO.play+'</span>FAKEMBY</div>'+
-  '<nav class="nav">'+TABS.map(function(t){return '<a href="#'+t[0]+'" data-tab="'+t[0]+'">'+icons[t[0]]+'<span>'+t[1]+'</span></a>';}).join('')+'</nav>'+
-  '<div class="side-foot"><span class="conn'+(running?' warn':'')+'"><i></i>'+(running?'同步中':'运行中')+'</span><button class="icon-btn" type="button" onclick="logout()" title="退出面板">'+ICO.logout+'</button></div></aside><main>'+
-  view('home','概览',
-    '<div class="nums"><div><span>条目总数</span><b>'+total+'</b></div><div><span>今日新增</span><b>'+fmt(today.added)+'</b></div><div><span>今日更新</span><b>'+fmt(today.updated)+'</b></div></div>'+
-    '<section class="card addr"><div><span class="card-sub">播放器里添加的服务器地址</span><code>'+esc(addr)+'</code></div><button class="ghost" type="button" onclick="copyAddr()">复制</button></section>'+
-    card('媒体库','上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量','<span class="tag '+syncCls+'">'+syncTag+'</span>',
-      '<div class="lib-list"><div class="lib-row lib-head"><span>名称</span><span class="lib-count">条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>'))+
-  view('tmdb','匹配',tmdbCard(st.tmdb))+
-  view('users','账号',
-    card('播放账号','在播放器里用这些账号登录','<span class="tag">'+(st.users||[]).length+' 个</span>',users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有账号</div>')+
-    card('新建账号','密码至少 6 位','','<form class="form-grid" onsubmit="addUser(event)"><label class="field"><span>用户名</span><input id="nu" required></label><label class="field"><span>密码</span><input id="np" type="password" autocomplete="new-password" minlength="6" required></label><button class="btn" id="addUserBtn" type="submit">创建</button></form><p class="form-msg err" id="uerr"></p>'))+
-  view('system','系统',
-    card('服务器名称','显示在播放器的服务器列表里','','<form class="setting-row" onsubmit="saveServerName(event)"><label class="field"><input id="serverNameInput" maxlength="64" value="'+esc(st.serverName||'')+'"></label><button class="btn" id="saveNameBtn" type="submit">保存</button></form><p class="form-msg" id="nameMsg"></p>')+
-    '<section class="card" id="updateCard"><div id="updateCardBody"></div></section>'+
-    card('运行日志','每 5 秒刷新','<label class="check"><input type="checkbox" onchange="errOnly=this.checked;loadLogs()" '+(errOnly?'checked':'')+'>只看异常</label><button class="ghost sm" type="button" onclick="loadLogs()">刷新</button>','<div class="upd-log" id="logBox">加载中…</div>'))+
-  '</main></div>'+
-  '<div class="modal-mask" id="modalMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><h3 id="modalTitle"></h3><p id="modalDesc"></p><label class="field" id="modalField" hidden><span id="modalLabel">新密码</span><input id="modalInput" type="password" autocomplete="new-password" placeholder="至少 6 位"></label><p class="form-msg err" id="modalErr"></p><div class="modal-actions"><button class="ghost" id="modalCancel" type="button">取消</button><button class="btn" id="modalOk" type="button">确认</button></div></div></div>'+
-  '<div class="modal-mask" id="devicesMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="devicesTitle" style="width:min(100%,460px)"><h3 id="devicesTitle">登录设备</h3><div id="devicesBody" style="margin-top:10px"></div></div></div>'+
-  '<div class="toast" id="toast"></div>';
-  Object.keys(keep).forEach(function(id){var el=document.getElementById(id);if(el)el.value=keep[id];});
-  bindUserActions();
-  showTab();
-  clearTimeout(syncTimer);if(running)syncTimer=setTimeout(refreshWhenIdle,5000);
-  initCollapse();
-  loadLogs();
-  updState=st.update||{};renderUpdateCard(updState);
-  var updPending=false;try{updPending=localStorage.getItem('fakemby_update_pending')==='1';}catch(e){}
-  if(updState.running||updPending)ensureUpdatePoll();else autoCheckUpdate();
-  if(tmdbSearched)renderTmdbResults(tmdbResults);
-}
-document.addEventListener('click',function(e){var dm=document.getElementById('devicesMask');if(dm&&e.target===dm)dm.hidden=true;});
-function initCollapse(){}
-function copyAddr(){var v=location.origin;if(navigator.clipboard)navigator.clipboard.writeText(v).then(function(){toast('已复制');},function(){toast('复制失败，请手动复制','err');});else toast('HTTP 下无法自动复制，请手动选中','err');}
-var logTimer=null,errOnly=false,syncTimer=null;
-var TABS=[['home','概览'],['tmdb','匹配'],['users','账号'],['system','系统']];
-function showTab(){
-  var cur=location.hash.slice(1);if(!TABS.some(function(t){return t[0]===cur;}))cur='home';
-  document.querySelectorAll('[data-view]').forEach(function(v){v.classList.toggle('on',v.dataset.view===cur);});
-  document.querySelectorAll('[data-tab]').forEach(function(a){a.classList.toggle('on',a.dataset.tab===cur);});
-}
-window.addEventListener('hashchange',function(){showTab();window.scrollTo(0,0);});
-function refreshWhenIdle(){
-  var a=document.activeElement,busy=(a&&a.tagName==='INPUT')||document.querySelector('.modal-mask:not([hidden])')||document.hidden;
-  if(busy)syncTimer=setTimeout(refreshWhenIdle,5000);else main();
-}
-async function loadLogs(){
-  var box=document.getElementById('logBox');if(!box)return;
-  try{
-    var d=await api('/panel/api/logs');
-    var lines=(d.items||[]).filter(function(it){return !errOnly||it.level!=='log';}).map(function(it){
-      var t=new Date(it.at);var p=function(n){return String(n).padStart(2,'0');};
-      return p(t.getHours())+':'+p(t.getMinutes())+':'+p(t.getSeconds())+' '+it.text;
-    });
-    box.textContent=lines.length?lines.join(String.fromCharCode(10)):'暂无日志';
-    box.scrollTop=box.scrollHeight;
-  }catch(e){box.textContent='日志加载失败：'+e.message;}
-  clearTimeout(logTimer);
-  logTimer=setTimeout(function(){if(document.hidden){logTimer=setTimeout(loadLogs,5000);}else loadLogs();},5000);
-}
-function bindUserActions(){
-  document.querySelectorAll('.js-devices').forEach(function(btn){btn.addEventListener('click',function(){openDevices(btn.dataset.id,btn.dataset.name);});});
-  document.querySelectorAll('.js-reset').forEach(function(btn){btn.addEventListener('click',function(){resetPw(btn.dataset.id,btn.dataset.name);});});
-  document.querySelectorAll('.js-del').forEach(function(btn){btn.addEventListener('click',function(){delUser(btn.dataset.id,btn.dataset.name);});});
-}
-var modalResolve=null;
-function toast(msg,type){
-  var el=document.getElementById('toast');if(!el)return;
-  el.textContent=msg;el.className='toast show '+(type||'');
-  clearTimeout(toast._t);toast._t=setTimeout(function(){el.className='toast '+(type||'');},2200);
-}
-function openModal(opts){
-  return new Promise(function(resolve){
-    modalResolve=resolve;
-    var mask=document.getElementById('modalMask');
-    var field=document.getElementById('modalField');
-    var input=document.getElementById('modalInput');
-    var err=document.getElementById('modalErr');
-    var ok=document.getElementById('modalOk');
-    document.getElementById('modalTitle').textContent=opts.title||'';
-    document.getElementById('modalDesc').textContent=opts.desc||'';
-    document.getElementById('modalLabel').textContent=opts.label||'新密码';
-    err.textContent='';
-    ok.textContent=opts.okText||'确认';
-    ok.className=opts.danger?'danger':'btn';
-    if(opts.input){field.hidden=false;input.value='';input.placeholder=opts.placeholder||'';input.minLength=opts.minLength||0;input.type=opts.inputType||'password';input.autocomplete=opts.inputType==='text'?'off':'new-password';}
-    else field.hidden=true;
-    mask.hidden=false;
-    document.getElementById('modalCancel').onclick=function(){closeModal(null);};
-    mask.onclick=function(e){if(e.target===mask)closeModal(null);};
-    ok.onclick=function(){
-      if(opts.input){
-        var v=input.value;
-        if(!v){err.textContent=opts.emptyMsg||'内容不能为空';input.focus();return;}
-        if(opts.minLength&&v.length<opts.minLength){err.textContent='密码至少 '+opts.minLength+' 位';input.focus();return;}
-        closeModal(v);
-      }else closeModal(true);
-    };
-    if(opts.input)setTimeout(function(){input.focus();},30);
-  });
-}
-function closeModal(value){
-  var mask=document.getElementById('modalMask');if(mask)mask.hidden=true;
-  var r=modalResolve;modalResolve=null;if(r)r(value);
-}
-async function addUser(e){
-  e.preventDefault();
-  var username=document.getElementById('nu').value.trim();
-  var password=document.getElementById('np').value;
-  var btn=document.getElementById('addUserBtn');
-  var err=document.getElementById('uerr');
-  err.textContent='';
-  if(!username||!password){err.textContent='用户名和密码不能为空';return;}
-  btn.disabled=true;btn.textContent='创建中…';
-  try{await api('/panel/api/users',{method:'POST',body:JSON.stringify({username:username,password:password})});await main();}
-  catch(ex){err.textContent=ex.message;btn.disabled=false;btn.textContent='创建账号';}
-}
-async function delUser(id,name){
-  var ok=await openModal({title:'删除账号',desc:'删除「'+name+'」后，该账号将无法再登录播放器。',okText:'删除',danger:true});
-  if(!ok)return;
-  try{await api('/panel/api/users/'+encodeURIComponent(id),{method:'DELETE'});await main();toast('账号已删除','ok');}
-  catch(ex){toast(ex.message,'err');}
-}
-async function resetPw(id,name){
-  var pw=await openModal({title:'修改密码',desc:'为「'+name+'」设置新的播放器登录密码。',input:true,label:'新密码',placeholder:'至少 6 位',emptyMsg:'新密码不能为空',okText:'保存',minLength:6});
-  if(pw===null)return;
-  try{await api('/panel/api/users/'+encodeURIComponent(id)+'/password',{method:'POST',body:JSON.stringify({password:pw})});toast('密码已修改，该账号需重新登录播放器','ok');}
-  catch(ex){toast(ex.message,'err');}
-}
-async function runSync(){
-  var btn=document.querySelector('.js-sync');
-  var msg=document.getElementById('syncMsg');
-  if(btn){btn.disabled=true;btn.innerHTML=ICO.sync+' 同步中…';}
-  if(msg)msg.textContent='';
-  try{await api('/panel/api/sync',{method:'POST'});setTimeout(main,1200);}
-  catch(ex){if(msg)msg.textContent=ex.message;if(btn){btn.disabled=false;btn.innerHTML=ICO.sync+' 立即同步';}}
-}
-async function saveServerName(e){
-  e.preventDefault();
-  var input=document.getElementById('serverNameInput');
-  var btn=document.getElementById('saveNameBtn');
-  var msg=document.getElementById('nameMsg');
-  var name=input.value.trim();
-  msg.className='form-msg';msg.textContent='';
-  if(!name){msg.textContent='服务器名称不能为空';msg.classList.add('err');input.focus();return;}
-  btn.disabled=true;btn.textContent='保存中…';
-  try{
-    var d=await api('/panel/api/server-name',{method:'POST',body:JSON.stringify({serverName:name})});
-    if(state)state.serverName=d.serverName;
-    var stat=document.getElementById('statServer');if(stat)stat.textContent=d.serverName;
-    input.value=d.serverName;msg.textContent='已保存，客户端重新连接后可见';msg.classList.add('ok');
-  }catch(ex){msg.textContent=ex.message;msg.classList.add('err');}
-  finally{btn.disabled=false;btn.textContent='保存名称';}
-}
-async function logout(){try{await api('/panel/api/logout',{method:'POST'});}catch(e){}loginView();}
-main();
-</script></body></html>`;
+const PANEL_HTML = "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\n<meta name=\"theme-color\" content=\"#f2f2f7\"><title>FAKEMBY · 管理面板</title>\n<style>\n:root{color-scheme:light;--bg:#f6f5f2;--side:#efede8;--panel:#fff;--soft:#f1efea;--line:#e3e0d8;--txt:#1b1a17;--sub:#5c5950;--dim:#8a867b;--acc:#b86e00;--on:#fff;--tint:#b86e0017;--ok:#1f7a4d;--warn:#a85b00;--err:#c0362c}\n@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111214;--side:#161719;--panel:#1a1c1f;--soft:#24262a;--line:#2d3035;--txt:#ecebe7;--sub:#b4b2ab;--dim:#85837d;--acc:#f2a93b;--on:#1c1305;--tint:#f2a93b1f;--ok:#55c58a;--warn:#f2a93b;--err:#ff7b6e}}\n*{box-sizing:border-box;margin:0;padding:0}[hidden]{display:none!important}\nbody{background:var(--bg);color:var(--txt);font:14px/1.55 -apple-system,\"PingFang SC\",\"Microsoft YaHei\",sans-serif}\nbutton,input{font:inherit;color:inherit}button{cursor:pointer}button:disabled{opacity:.4;cursor:default}\nsvg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}\nh1{font-size:19px}h2{font-size:14px}code{font-family:ui-monospace,Menlo,monospace;font-size:12.5px}\n.shell{display:grid;grid-template-columns:210px minmax(0,1fr);min-height:100vh}\n.side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:22px;padding:20px 12px;background:var(--side);border-right:1px solid var(--line)}\n.brand,.login-brand{display:flex;align-items:center;gap:10px;padding:0 8px;font-weight:800;letter-spacing:1px}\n.brand-mark{display:grid;place-items:center;width:30px;height:30px;border-radius:8px;background:var(--acc);color:var(--on)}.brand-mark svg{fill:currentColor;stroke:none;width:14px}\n.brand-sub{display:none}\n.nav{display:flex;flex-direction:column;gap:2px}.nav a{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;color:var(--sub);text-decoration:none}\n.nav a:hover{background:var(--soft)}.nav a.on{background:var(--tint);color:var(--acc);font-weight:700}.nav a.dot::after{content:\"\";width:6px;height:6px;border-radius:9px;background:var(--err);margin-left:auto}\n.side-foot{margin-top:auto;display:flex;align-items:center;justify-content:space-between;padding:0 8px}\n.conn{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--sub)}.conn i{width:7px;height:7px;border-radius:9px;background:var(--ok)}.conn.warn i{background:var(--warn)}\nmain{width:100%;max-width:980px;padding:0 28px 40px}\n.head{display:flex;justify-content:space-between;align-items:center;min-height:68px}\n.view{display:none}.view.on{display:block}\n.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:14px}\n.card-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.card-title>div{min-width:0}.card-ico{display:none}\n.card-sub,.hint,.user-meta,.device-meta,.tmdb-result-meta,.tmdb-switch-copy small{color:var(--dim);font-size:12px}.hint{margin-top:10px}\n.tag{padding:2px 9px;border-radius:99px;background:var(--soft);color:var(--sub);font-size:11.5px;white-space:nowrap}.tag.ok{color:var(--ok)}.tag.warn{color:var(--warn)}.tag.err{color:var(--err)}\n.nums{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:14px}\n.nums div{background:var(--panel);padding:16px 18px}.nums b{display:block;font-size:26px;font-variant-numeric:tabular-nums;line-height:1.3}.nums span{color:var(--dim);font-size:12px}\n.addr{display:flex;align-items:center;justify-content:space-between;gap:12px}.addr code{display:block;font-size:15px;overflow-wrap:anywhere}\n.lib-list{margin-top:8px}.lib-row{display:grid;grid-template-columns:1fr 90px 110px 150px;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}\n.lib-head{color:var(--dim);font-size:12px;border:0}.lib-count,.lib-watermark{text-align:right;font-variant-numeric:tabular-nums}.lib-watermark{color:var(--dim);font-size:12px}\n.lib-name i{display:block;height:3px;margin-top:5px;border-radius:3px;background:var(--acc);min-width:3px}\n.setting-row,.form-grid,.tmdb-search{display:flex;gap:10px;align-items:flex-end;margin-top:14px;flex-wrap:wrap}\n.field{flex:1;min-width:170px;display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--sub)}\ninput{height:38px;width:100%;padding:0 11px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:14px}input:focus{outline:2px solid var(--acc);border-color:transparent}\n.btn,.ghost,.danger{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 15px;border-radius:8px;border:1px solid var(--line);background:none;font-weight:600;font-size:13px;white-space:nowrap}\n.btn{background:var(--acc);border-color:var(--acc);color:var(--on)}.ghost:hover{background:var(--soft)}.danger{color:var(--err)}.sm{min-height:30px;padding:0 10px;font-size:12px}\n.icon-btn,.link-btn{background:none;border:0;color:var(--dim)}\n.form-msg,.err{font-size:12px;margin-top:6px;color:var(--dim)}.err,.form-msg.err{color:var(--err)}.form-msg.ok{color:var(--ok)}\n.user-list{margin-top:10px}.user-row,.device-row,.tmdb-result{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--line);flex-wrap:wrap}\n.user-main{display:flex;gap:10px;align-items:center}.avatar{width:32px;height:32px;display:grid;place-items:center;border-radius:99px;background:var(--tint);color:var(--acc);font-weight:700}\n.user-actions,.device-actions,.tmdb-result-actions,.upd-actions,.tmdb-actions,.modal-actions{display:flex;gap:8px;flex-wrap:wrap}.upd-actions,.tmdb-actions{margin-top:12px}.modal-actions{justify-content:flex-end;margin-top:16px}\n.empty{padding:20px;text-align:center;color:var(--dim)}\n.tmdb-switch-row{display:flex;justify-content:space-between;align-items:center;margin-top:14px;gap:12px}.tmdb-switch-copy b,.tmdb-switch-copy small{display:block}.tmdb-switch-row input{width:18px;height:18px;accent-color:var(--acc)}\n.tmdb-meter{margin-top:14px}.tmdb-meter-head,.tmdb-state,.upd-status{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--sub);margin-top:8px}\n.tmdb-bar,.upd-bar{height:6px;margin-top:8px;background:var(--soft);border-radius:9px;overflow:hidden}.tmdb-bar i,.upd-bar i{display:block;height:100%;background:var(--acc)}.upd-bar.ok i{background:var(--ok)}.upd-bar.err i{background:var(--err)}\n.tmdb-failed-list{max-height:260px;overflow:auto}.upd-top,.upd-changelog{margin-top:12px;color:var(--sub);font-size:12px}\n.upd-log,.upd-changelog pre{margin-top:10px;padding:12px;max-height:180px;overflow:auto;border-radius:8px;background:var(--bg);color:var(--sub);font:12px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all}\n#logBox{max-height:420px!important}.check{display:flex;gap:6px;align-items:center;margin-left:auto;font-size:12px;color:var(--sub)}.check input{width:auto;height:auto}\n.spinner,.upd-mini-spin{display:inline-block;width:13px;height:13px;border:2px solid var(--line);border-top-color:var(--acc);border-radius:9px;animation:s .8s linear infinite}@keyframes s{to{transform:rotate(360deg)}}\n.boot,.login-wrap{min-height:100vh;display:grid;place-items:center;padding:20px}\n.login-card,.modal-card{width:min(100%,400px);background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px}.login-card h1{margin:20px 0 4px}.login-desc,.modal-card p{color:var(--sub);font-size:12.5px}.login-form{margin-top:16px}.login-btn{width:100%;margin-top:12px}\n.modal-mask{position:fixed;inset:0;z-index:20;display:grid;place-items:center;padding:20px;background:#0008}.modal-card .field{margin-top:12px}\n.toast{position:fixed;left:50%;bottom:80px;transform:translateX(-50%);padding:9px 16px;border-radius:8px;background:var(--txt);color:var(--bg);opacity:0;pointer-events:none;z-index:30}.toast.show{opacity:1}\n@media(max-width:700px){.shell{display:block}.side{position:static;height:auto;flex-direction:row;justify-content:space-between;padding:10px 8px;border:0;border-bottom:1px solid var(--line)}\n.side-foot{margin:0;gap:12px}.nav{position:fixed;z-index:10;left:0;right:0;bottom:0;flex-direction:row;background:var(--side);border-top:1px solid var(--line);padding:6px 6px calc(6px + env(safe-area-inset-bottom))}.nav a{flex:1;flex-direction:column;gap:2px;font-size:11px;padding:6px}.nav a.dot::after{position:absolute;margin:0 0 0 30px}\nmain{padding:0 12px 90px}.nums div{padding:12px}.nums b{font-size:19px}.lib-row{grid-template-columns:1fr 70px 80px}.lib-watermark{display:none}}\n</style></head>\n<body><div class=\"app\" id=\"app\"><div class=\"boot\"><span class=\"spinner\"></span>加载中…</div></div>\n<script>\nvar app=document.getElementById('app');\nvar state=null;\nvar tmdbQuery='', tmdbResults=[], tmdbSearched=false;\nvar ICO={\n play:'<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M8 5v14l11-7z\"/></svg>',\n sync:'<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M20 11a8 8 0 0 0-14.9-3M4 5v4h4\"/><path d=\"M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4\"/></svg>',\n server:'<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"6\" rx=\"2\"/><rect x=\"3\" y=\"14\" width=\"18\" height=\"6\" rx=\"2\"/><path d=\"M7 7h.01M7 17h.01\"/></svg>',\n users:'<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\"/><circle cx=\"9\" cy=\"7\" r=\"4\"/><path d=\"M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75\"/></svg>',\n plus:'<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 5v14M5 12h14\"/></svg>',\n  tmdb:'<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M8 12h8M12 8v8\"/><path d=\"M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2\"/></svg>',\n logout:'<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M10 17l5-5-5-5\"/><path d=\"M15 12H3\"/><path d=\"M21 19V5a2 2 0 0 0-2-2h-6\"/></svg>'\n};\nfunction esc(v){return String(v==null?'':v).replace(/[&<>\"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c];});}\nfunction fmt(n){return Number(n||0).toLocaleString('zh-CN');}\nfunction when(v){if(!v)return '未完成';var d=new Date(v);return isNaN(d.getTime())?String(v):d.toLocaleString('zh-CN');}\nasync function api(path,opts){\n  opts=opts||{};\n  var r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'},credentials:'same-origin'},opts));\n  var d={};try{d=await r.json();}catch(e){}\n  if(!r.ok)throw new Error(d.ErrorMessage||('HTTP '+r.status));\n  return d;\n}\nfunction loginView(msg){\n  app.innerHTML='<div class=\"login-wrap\"><div class=\"login-card\">'+\n    '<div class=\"login-brand\"><span class=\"brand-mark\">'+ICO.play+'</span><span class=\"brand-copy\"><span class=\"brand-title\">FAKEMBY</span><span class=\"brand-sub\">EMBY GATEWAY</span></span></div>'+\n    '<h1>管理面板</h1><p class=\"login-desc\">输入部署时设置的面板管理密码。它不是 Emby 播放账号密码。</p>'+\n    '<form class=\"login-form\" onsubmit=\"doLogin(event)\"><label class=\"field\"><span>面板管理密码</span><input id=\"pw\" type=\"password\" autocomplete=\"current-password\" placeholder=\"输入管理密码\" required autofocus></label>'+\n    '<button class=\"btn login-btn\" id=\"loginBtn\" type=\"submit\">进入面板</button></form>'+\n    '<p class=\"err\" id=\"loginErr\">'+esc(msg||'')+'</p><p class=\"login-foot\">本地媒体库 · 多账号 · 同步管理</p></div></div>';\n}\nasync function doLogin(e){\n  if(e)e.preventDefault();\n  var pw=document.getElementById('pw');var btn=document.getElementById('loginBtn');\n  btn.disabled=true;btn.textContent='验证中…';\n  try{await api('/panel/api/login',{method:'POST',body:JSON.stringify({password:pw.value})});await main();}\n  catch(ex){loginView(ex.message||'登录失败');}\n}\nfunction statCard(label,value,foot,id,badge){\n  return '<div class=\"stat\">'+(badge?'<span class=\"stat-badge\">'+badge+'</span>':'')+'<div class=\"stat-label\">'+label+'</div><div class=\"stat-value\"'+(id?' id=\"'+id+'\"':'')+'>'+value+'</div><div class=\"stat-foot\">'+foot+'</div></div>';\n}\nfunction tmdbTypeLabel(type){return ({1:'电影',2:'连续剧',3:'综艺',4:'动漫'})[Number(type)]||'';}\nfunction tmdbCard(t){\n  t=t||{};var full=t.full||{},inc=t.incremental||{};\n  var enabled=!!t.enabled,keySet=!!t.keySet;\n  var eligible=Number(t.eligible||0),matched=Number(t.matched||0);\n  var pct=eligible?Math.min(100,Math.round(matched*100/eligible)):0;\n  var running=!!full.running,done=!!full.done,started=!!full.started;\n  var tag=enabled?(running?'全量匹配中':(keySet?'已开启':'缺少 Key')):'未开启';\n  var tagClass=!enabled?'':(running?'warn':(keySet?'ok':'err'));\n  var fullTotal=Number(full.total||eligible)||0;\n  var fullLabel=running?'全量匹配中':(done?'全量已完成':(started?'全量已暂停':'全量未开始'));\n  var fullDetail=running?('已处理 '+fmt(full.processed||0)+(fullTotal?' / '+fmt(fullTotal):'')):(done?'新入库和旧库都已跑过一遍':(started?'上次中断在全量游标处':'开启后从新入库倒序开始'));\n  var startLabel=running?'匹配中…':(done?'重新全量':(started?'继续全量':'开始全量'));\n  var failed=Number(t.failedCount||0),retry=t.retry||{},retryRunning=!!retry.running;\n  var err=full.error||inc.error||retry.error||'';\n  return '<section class=\"card\"><div class=\"card-head\"><div class=\"card-title\"><span class=\"card-ico\">'+ICO.tmdb+'</span><div><h2>TMDB 聚合匹配</h2><p class=\"card-sub\">为电影、连续剧、动漫、综艺写入 TMDB ID，Forward / Rex 才能按作品聚合</p></div></div><span class=\"tag '+tagClass+'\">'+tag+'</span></div>'+\n    '<label class=\"tmdb-switch-row\"><span class=\"tmdb-switch-copy\"><b>开启 TMDB 聚合匹配</b><small>关闭后不再向播放器输出 Tmdb，但已保存的匹配不会删除</small></span><input id=\"tmdbToggle\" type=\"checkbox\" '+(enabled?'checked':'')+' onchange=\"toggleTmdb(this.checked)\"><span class=\"tmdb-switch\"></span></label>'+\n    '<form class=\"setting-row\" onsubmit=\"saveTmdbKey(event)\"><label class=\"field\"><span>TMDB API Key</span><input id=\"tmdbKey\" type=\"password\" autocomplete=\"off\" placeholder=\"'+(keySet?'已配置，留空不修改':'填写 v3 API Key 或 v4 Read Token')+'\"></label><button class=\"btn\" id=\"tmdbKeyBtn\" type=\"submit\">保存 Key</button></form>'+\n    '<p class=\"hint\">Key 加密保存在本机，不回显。首次开启自动全量匹配，之后只补新增条目。</p>'+\n    (!enabled?(err?'<p class=\"form-msg err\">'+esc(err)+'</p>':'')+'</section>':\n    '<div class=\"tmdb-meter\"><div class=\"tmdb-meter-head\"><span>已匹配 <b>'+fmt(matched)+'</b> / '+fmt(eligible)+' 条</span><span>'+pct+'%</span></div><div class=\"tmdb-bar\"><i style=\"width:'+pct+'%\"></i></div></div>'+\n    '<div class=\"tmdb-state\"><span>'+fullLabel+' · '+fullDetail+'</span><span>'+(running&&full.current?'正在：'+esc(full.current):'')+'</span></div>'+\n    '<div class=\"tmdb-actions\"><button class=\"btn\" type=\"button\" onclick=\"startTmdbFull()\" '+(running||!enabled?'disabled':'')+'>'+startLabel+'</button><button class=\"ghost\" type=\"button\" onclick=\"stopTmdbFull()\" '+(running?'':'disabled')+'>停止全量</button><button class=\"ghost\" type=\"button\" onclick=\"retryTmdbFailed()\" '+(retryRunning||!enabled||!keySet||failed<=0?'disabled':'')+'>'+(retryRunning?'重试中 '+fmt(retry.processed||0)+'/'+fmt(retry.total||failed):'重试失败项 '+fmt(failed))+'</button>'+(retryRunning?'<button class=\"ghost\" type=\"button\" onclick=\"stopTmdbRetry()\">停止重试</button>':'')+'<button class=\"ghost\" type=\"button\" onclick=\"main()\">刷新状态</button></div>'+\n    (failed>0||retryRunning?'<div class=\"tmdb-state\"><span>待重试 <b>'+fmt(failed)+'</b> 条'+(retryRunning?' · 重试已处理 '+fmt(retry.processed||0)+'，成功 '+fmt(retry.matched||0):'')+'</span><span>'+(retry.current?'正在：'+esc(retry.current):'')+'</span></div>':'')+\n    (failed>0&&(t.failedItems||[]).length?'<div class=\"tmdb-results tmdb-failed-list\">'+(t.failedItems||[]).map(function(it){\n      return '<div class=\"tmdb-result\"><div class=\"tmdb-result-main\"><div class=\"tmdb-result-name\">'+esc(it.name)+'</div><div class=\"tmdb-result-meta\">'+esc(it.error||'未匹配')+' · 已试 '+fmt(it.attempts||1)+' 次</div></div><div class=\"tmdb-result-actions\"><button class=\"ghost sm\" type=\"button\" onclick=\"retryTmdbOne('+Number(it.vodId)+',this)\" '+(retryRunning||!enabled||!keySet?'disabled':'')+'>重试</button></div></div>';\n    }).join('')+'</div>':'')+\n    (err?'<p class=\"form-msg err\">'+esc(err)+'</p>':'')+\n    '<form class=\"tmdb-search\" onsubmit=\"searchTmdb(event)\"><label class=\"field\"><span>搜索本地库并单独匹配</span><input id=\"tmdbSearch\" value=\"'+esc(tmdbQuery)+'\" placeholder=\"输入电影 / 剧集名称\" autocomplete=\"off\"></label><button class=\"btn\" type=\"submit\" id=\"tmdbSearchBtn\">搜索</button></form>'+\n    '<div class=\"tmdb-results\" id=\"tmdbResults\"></div>'+\n    '<p class=\"hint\">匹配有误时点「指定 ID」修正。</p></section>');\n}\nfunction renderTmdbResults(items){\n  var box=document.getElementById('tmdbResults');if(!box)return;\n  items=items||[];\n  if(!items.length){box.innerHTML='<div class=\"empty\">'+(tmdbSearched?'没有搜到，换个关键词试试':'搜索后会在这里显示结果')+'</div>';return;}\n  var enabled=!!(state&&state.tmdb&&state.tmdb.enabled);\n  box.innerHTML=items.map(function(it){\n    var cur=it.current;\n    var curText=cur?('TMDB '+esc(cur.tmdbId)+' · '+(cur.source==='manual'?'手动':'自动')):'未匹配';\n    return '<div class=\"tmdb-result\"><div class=\"tmdb-result-main\"><div class=\"tmdb-result-name\">'+esc(it.name)+'</div><div class=\"tmdb-result-meta\">'+esc(it.typeName||tmdbTypeLabel(it.type))+' · '+esc(it.year||'—')+' · '+curText+'</div></div><div class=\"tmdb-result-actions\"><button class=\"ghost sm js-tmdb-auto\" type=\"button\" data-id=\"'+esc(it.vodId)+'\" data-name=\"'+esc(it.name)+'\" '+(enabled?'':'disabled')+'>自动匹配</button><button class=\"ghost sm js-tmdb-manual\" type=\"button\" data-id=\"'+esc(it.vodId)+'\" data-name=\"'+esc(it.name)+'\" '+(enabled?'':'disabled')+'>'+(cur?'改 ID':'指定 ID')+'</button>'+(cur?'<button class=\"danger sm js-tmdb-clear\" type=\"button\" data-id=\"'+esc(it.vodId)+'\" data-name=\"'+esc(it.name)+'\">清除</button>':'')+'</div></div>';\n  }).join('');\n  document.querySelectorAll('.js-tmdb-auto').forEach(function(btn){btn.addEventListener('click',function(){autoTmdb(btn.dataset.id,btn.dataset.name,btn);});});\n  document.querySelectorAll('.js-tmdb-manual').forEach(function(btn){btn.addEventListener('click',function(){manualTmdb(btn.dataset.id,btn.dataset.name);});});\n  document.querySelectorAll('.js-tmdb-clear').forEach(function(btn){btn.addEventListener('click',function(){clearTmdb(btn.dataset.id,btn.dataset.name);});});\n}\nfunction updateTmdbResult(vodId,match){\n  for(var i=0;i<tmdbResults.length;i++)if(Number(tmdbResults[i].vodId)===Number(vodId)){\n    if(match)tmdbResults[i].current={tmdbId:String(match.tmdbId),mediaType:match.mediaType,season:match.season,source:match.source||'auto',title:match.title||''};\n    else tmdbResults[i].current=null;\n    break;\n  }\n}\nasync function saveTmdbKey(e){\n  e.preventDefault();\n  var input=document.getElementById('tmdbKey'),btn=document.getElementById('tmdbKeyBtn');\n  var key=input?input.value.trim():'';\n  if(!key){toast('请先填写 TMDB API Key','err');if(input)input.focus();return;}\n  btn.disabled=true;btn.textContent='验证中…';\n  try{await api('/panel/api/tmdb/config',{method:'POST',body:JSON.stringify({apiKey:key})});await main();toast('TMDB API Key 已保存','ok');}\n  catch(ex){toast(ex.message,'err');btn.disabled=false;btn.textContent='保存 Key';}\n}\nasync function toggleTmdb(checked){\n  var input=document.getElementById('tmdbKey');\n  var key=input?input.value.trim():'';\n  try{var body={enabled:!!checked};if(checked&&key)body.apiKey=key;await api('/panel/api/tmdb/config',{method:'POST',body:JSON.stringify(body)});await main();toast(checked?'TMDB 聚合匹配已开启':'TMDB 聚合匹配已关闭',checked?'ok':'');}\n  catch(ex){toast(ex.message,'err');await main();}\n}\nasync function retryTmdbOne(vodId,btn){\n  if(btn){btn.disabled=true;btn.textContent='重试中…';}\n  try{\n    var d=await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId)})});\n    toast('已匹配 TMDB '+d.match.tmdbId,'ok');await main();\n  }catch(ex){toast(ex.message,'err');if(btn){btn.disabled=false;btn.textContent='重试';}await main();}\n}\nasync function retryTmdbFailed(){\n  try{await api('/panel/api/tmdb/failed/retry',{method:'POST',body:'{}'});toast('已开始重试失败条目','ok');await main();setTimeout(main,2500);}\n  catch(ex){toast(ex.message,'err');}\n}\nasync function stopTmdbRetry(){\n  try{await api('/panel/api/tmdb/failed/stop',{method:'POST',body:'{}'});toast('已请求停止重试','ok');await main();}\n  catch(ex){toast(ex.message,'err');}\n}\nasync function startTmdbFull(){\n  var full=(state&&state.tmdb&&state.tmdb.full)||{};\n  try{await api('/panel/api/tmdb/full/start',{method:'POST',body:JSON.stringify({reset:!!full.done})});await main();toast(full.done?'已重新开始全量匹配':'全量匹配已启动','ok');}\n  catch(ex){toast(ex.message,'err');}\n}\nasync function stopTmdbFull(){\n  try{await api('/panel/api/tmdb/full/stop',{method:'POST'});toast('已请求停止全量，当前条目处理完就停','ok');await main();}\n  catch(ex){toast(ex.message,'err');}\n}\nasync function searchTmdb(e){\n  e.preventDefault();\n  var input=document.getElementById('tmdbSearch'),btn=document.getElementById('tmdbSearchBtn');\n  var q=input?input.value.trim():'';\n  tmdbQuery=q;\n  if(!q){tmdbResults=[];tmdbSearched=false;renderTmdbResults(tmdbResults);return;}\n  btn.disabled=true;btn.textContent='搜索中…';\n  try{var d=await api('/panel/api/tmdb/search?q='+encodeURIComponent(q));tmdbResults=d.items||[];tmdbSearched=true;renderTmdbResults(tmdbResults);}\n  catch(ex){toast(ex.message,'err');if(input)input.focus();}\n  finally{btn.disabled=false;btn.textContent='搜索';}\n}\nasync function autoTmdb(vodId,name,btn){\n  if(btn){btn.disabled=true;btn.textContent='匹配中…';}\n  try{\n    var d=await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId)})});\n    updateTmdbResult(vodId,d.match);await main();toast('「'+(name||'')+'」已匹配 TMDB '+d.match.tmdbId,'ok');\n  }catch(ex){toast(ex.message,'err');if(btn){btn.disabled=false;btn.textContent='自动匹配';}}\n}\nasync function manualTmdb(vodId,name){\n  var id=await openModal({title:'指定 TMDB ID',desc:'为「'+(name||'')+'」填写 TMDB 数字 ID。会自动判断电影或剧集；填错可重新修改。',input:true,inputType:'text',label:'TMDB ID',placeholder:'例如 12345',emptyMsg:'TMDB ID 不能为空',okText:'匹配'});\n  if(id===null)return;\n  try{\n    var d=await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId),tmdbId:String(id).trim()})});\n    updateTmdbResult(vodId,d.match);await main();toast('已指定 TMDB '+d.match.tmdbId,'ok');\n  }catch(ex){toast(ex.message,'err');}\n}\nasync function clearTmdb(vodId,name){\n  var ok=await openModal({title:'清除 TMDB 匹配',desc:'清除「'+(name||'')+'」的 TMDB ID 后，它不会再参与 Forward / Rex 聚合。',okText:'清除',danger:true});\n  if(!ok)return;\n  try{await api('/panel/api/tmdb/match',{method:'POST',body:JSON.stringify({vodId:Number(vodId),clear:true})});updateTmdbResult(vodId,null);await main();toast('已清除 TMDB 匹配','ok');}\n  catch(ex){toast(ex.message,'err');}\n}\nvar updState=null,updTimer=null,updPolling=false;\nfunction stopUpdTimer(){if(updTimer){clearInterval(updTimer);updTimer=null;}}\nfunction renderUpdateCard(u){\n  var box=document.getElementById('updateCardBody');if(!box)return;\n  u=u||{};updState=u;\n  var running=!!u.running,ok=u.ok,pct=Math.max(0,Math.min(100,Number(u.percent||0)));\n  var available=!!u.available&&!running;\n  var cls=running?'running':(ok===true?'ok':(ok===false?'err':''));\n  var tag=running?('更新中 '+pct+'%'):(ok===true?'已更新':(ok===false?(u.rolledBack?'已回滚':'更新失败'):(available?'有新版':(u.latest?'已是最新':'未检查'))));\n  var tagCls=running?'warn':(ok===true?'ok':(ok===false?'err':(available?'warn':'')));\n  var msg=u.message||(running?'正在更新…':(ok===true?'更新成功':(ok===false?'更新失败':(u.checkError?'检查更新失败':(available?'发现新版本，可以更新':(u.latest?'当前已是最新版本':'点击检查更新获取最新版本'))))));\n  var ver='当前版本 <b>v'+esc(u.current||state&&state.version||'--')+'</b>';\n  if(u.latest)ver+=' · 最新版本 <b>v'+esc(u.latest)+'</b>';\n  if(u.checkedAt)ver+=' · 检查于 '+esc(when(new Date(u.checkedAt).toISOString()));\n  if(u.checkError)ver+=' · <span style=\"color:var(--err)\">检查失败：'+esc(u.checkError)+'</span>';\n  var logs=(u.log||[]).slice(-30);\n  var html='<div class=\"card-head\"><div class=\"card-title\"><span class=\"card-ico\">'+ICO.sync+'</span><div><h2>在线更新</h2><p class=\"card-sub\">从 GitHub 拉取新版本</p></div></div><span class=\"tag '+tagCls+'\">'+tag+'</span></div>'+\n    '<div class=\"upd-top\"><div class=\"upd-ver\">'+ver+'</div></div>'+\n    (cls?'<div class=\"upd-bar '+cls+'\"><i style=\"width:'+pct+'%\"></i></div>':'')+\n    '<div class=\"upd-status\"><span class=\"upd-msg\">'+(running?'<span class=\"upd-mini-spin\"></span>':'')+esc(msg)+'</span><span class=\"upd-pct\">'+(running||ok===true||ok===false?pct+'%':'')+'</span></div>'+\n    '<div class=\"upd-actions\">'+\n      '<button class=\"ghost\" id=\"updCheckBtn\" type=\"button\" onclick=\"checkUpdate()\" '+(running?'disabled':'')+'>检查更新</button>'+\n      (running||available?'<button class=\"btn\" id=\"updStartBtn\" type=\"button\" onclick=\"startUpdate(false)\" '+(running?'disabled':'')+'>'+(running?'更新中…':'立即更新 v'+esc(u.latest))+'</button>':'')+\n      (!running&&u.latest&&!available?'<button class=\"ghost\" type=\"button\" onclick=\"startUpdate(true)\">重装最新版</button>':'')+\n    '</div>'+\n    (u.changelog?'<details class=\"upd-changelog\"><summary>查看更新日志</summary><pre>'+esc(u.changelog)+'</pre></details>':'')+\n    '<pre class=\"upd-log\" id=\"updLog\"'+(logs.length?'':' hidden')+'>'+esc(logs.join('\\n'))+'</pre>'+\n    '<p class=\"hint\">更新在后台执行，可关闭页面；失败自动回滚。</p>';\n  box.innerHTML=html;\n  var tab=document.querySelector('[data-tab=\"system\"]');if(tab)tab.classList.toggle('dot',available);\n}\nasync function pollUpdate(){\n  if(updPolling)return;updPolling=true;\n  try{\n    var u=await api('/panel/api/version');\n    if(state)state.update=u;renderUpdateCard(u);\n    if(u.running){try{localStorage.setItem('fakemby_update_pending','1');}catch(e){}}\n    else{\n      stopUpdTimer();try{localStorage.removeItem('fakemby_update_pending');}catch(e){}\n      if(u.ok===false)toast(u.message||'更新失败','err');\n    }\n  }catch(e){\n    if(updState&&updState.running)renderUpdateCard(Object.assign({},updState,{message:'服务正在重启，等待恢复后自动显示最新进度…'}));\n  }finally{updPolling=false;}\n}\nfunction ensureUpdatePoll(){\n  if(!updTimer)updTimer=setInterval(pollUpdate,1000);\n  pollUpdate();\n}\nasync function checkUpdate(){\n  if(updState&&updState.running)return;\n  var btn=document.getElementById('updCheckBtn');\n  if(btn){btn.disabled=true;btn.innerHTML='<span class=\"upd-mini-spin\"></span> 检查中…';}\n  try{\n    var u=await api('/panel/api/version?check=1');\n    if(state)state.update=u;renderUpdateCard(u);\n    toast(u.checkError?'检查失败：'+u.checkError:(u.available?'发现新版本 v'+u.latest:'已是最新版本'),u.checkError?'err':'ok');\n    if(u.running)ensureUpdatePoll();\n  }catch(e){toast(e.message||'检查失败','err');renderUpdateCard(updState||{});}\n}\nasync function startUpdate(force){\n  if(updState&&updState.running)return;\n  if(!force){\n    var ok=await openModal({title:'在线更新 FAKEMBY？',desc:'将下载最新版本并在后台重启服务。更新期间面板和播放器会短暂断开；可以关闭页面或锁屏，回来后自动显示真实进度，失败会自动回滚。',okText:'开始更新'});\n    if(!ok)return;\n  }\n  try{localStorage.setItem('fakemby_update_pending','1');}catch(e){}\n  var btn=document.getElementById('updStartBtn');\n  if(btn){btn.disabled=true;btn.innerHTML='<span class=\"upd-mini-spin\"></span> 启动中…';}\n  try{\n    var u=await api('/panel/api/update',{method:'POST',body:JSON.stringify({force:!!force})});\n    if(state)state.update=u;renderUpdateCard(u);ensureUpdatePoll();toast('已开始后台更新','ok');\n  }catch(e){\n    try{localStorage.removeItem('fakemby_update_pending');}catch(_){}\n    toast(e.message||'启动更新失败','err');renderUpdateCard(updState||{});\n  }\n}\nfunction autoCheckUpdate(){\n  if(updState&&updState.running)return;\n  var ts=Number(updState&&updState.checkedAt||0);\n  if(!updState||!ts||Date.now()-ts>6*3600000){\n    api('/panel/api/version?check=1').then(function(u){if(state)state.update=u;renderUpdateCard(u);if(u.running)ensureUpdatePoll();}).catch(function(){});\n  }\n}\nasync function openDevices(userId,name){\n  try{\n    var d=await api('/panel/api/sessions');\n    var rows=(d.items||[]).filter(function(s){return s.userId===userId;});\n    document.getElementById('devicesTitle').textContent='登录设备 · '+(name||'');\n    document.getElementById('devicesBody').innerHTML=(rows.length?rows.map(function(s){\n      var meta=[s.client||'未知客户端',s.deviceName||'',s.ip||'',s.lastSeenAt?'最近活跃 '+when(new Date(s.lastSeenAt).toISOString()):'',s.expiresAt?'到期 '+when(new Date(s.expiresAt).toISOString()):''].filter(Boolean).join(' · ');\n      return '<div class=\"device-row\"><div class=\"device-main\"><div class=\"device-name\">'+esc(s.deviceName||s.client||'未知设备')+'</div><div class=\"device-meta\">'+esc(meta)+'</div></div><div class=\"device-actions\"><button class=\"danger sm js-kick-one\" type=\"button\" data-id=\"'+esc(s.id)+'\">踢下线</button></div></div>';\n    }).join(''):'<div class=\"empty\">没有新版登录会话（旧版播放器凭证可通过下方“全部踢下线”失效）</div>')+\n      '<div class=\"modal-actions\" style=\"justify-content:space-between\"><button class=\"danger\" type=\"button\" id=\"devicesKickAll\">全部踢下线</button><button class=\"ghost\" type=\"button\" id=\"devicesCloseBtn\">关闭</button></div>';\n    document.getElementById('devicesMask').hidden=false;\n    document.querySelectorAll('.js-kick-one').forEach(function(btn){btn.addEventListener('click',async function(){\n      btn.disabled=true;\n      try{await api('/panel/api/sessions/'+encodeURIComponent(btn.dataset.id),{method:'DELETE'});toast('已踢下线','ok');openDevices(userId,name);main();}\n      catch(ex){toast(ex.message,'err');btn.disabled=false;}\n    });});\n    document.getElementById('devicesCloseBtn').onclick=function(){document.getElementById('devicesMask').hidden=true;};\n    document.getElementById('devicesKickAll').onclick=async function(){\n      if(!window.confirm('确定让「'+(name||'')+'」的所有设备（含旧版登录凭证）全部下线？'))return;\n      try{var r=await api('/panel/api/users/'+encodeURIComponent(userId)+'/sessions',{method:'DELETE'});document.getElementById('devicesMask').hidden=true;toast('已踢下线 '+(r.revoked||0)+' 个会话，旧凭证同时失效','ok');main();}\n      catch(ex){toast(ex.message,'err');}\n    };\n  }catch(ex){toast(ex.message,'err');}\n}\ndocument.addEventListener('visibilitychange',function(){\n  if(document.hidden)return;\n  var pending=false;try{pending=localStorage.getItem('fakemby_update_pending')==='1';}catch(e){}\n  if(pending||(updState&&updState.running))ensureUpdatePoll();\n});\nasync function main(){\n  var st;\n  try{st=await api('/panel/api/status');}catch(e){return loginView(e.message==='请先登录面板'?'':(e.message||''));}\n  state=st;\n  var libs=Object.entries(st.sync.libraries||{});\n  var running=!!st.sync.running;\n  var total=fmt(st.sync.totalItems);\n  var syncErr=!running&&st.sync.lastStats&&st.sync.lastStats.error||'';\n  var allDone=libs.every(function(p){return p[1]&&p[1].fullSyncDone;});\n  var syncTag=running?'同步进行中':(syncErr?'同步失败':(allDone?'已就绪':'未完成'));\n  var syncCls=syncErr?'err':(running||!allDone?'warn':'ok');\n  var last=esc(when(st.sync.lastSyncAt));\n  var max=Math.max.apply(null,[1].concat(libs.map(function(p){return p[1].count||0;})));\n  var libRows=libs.map(function(p){\n    var l=p[1],done=l.fullSyncDone;\n    return '<div class=\"lib-row\"><span class=\"lib-name\">'+esc(p[0])+'<i style=\"width:'+Math.round((l.count||0)*100/max)+'%\"></i></span><span class=\"lib-count\">'+fmt(l.count)+'</span><span><span class=\"tag '+(done?'ok':'warn')+'\">'+(done?'已全量':(l.nextPage||1)+'/'+(l.pagecount||'?'))+'</span></span><span class=\"lib-watermark\">'+esc(l.watermark||'—')+'</span></div>';\n  }).join('');\n  var users=(st.users||[]).map(function(u){\n    var initial=(u.username||'?').slice(0,1).toUpperCase();\n    return '<div class=\"user-row\"><div class=\"user-main\"><span class=\"avatar\">'+esc(initial)+'</span><div class=\"user-copy\"><div class=\"user-name\">'+esc(u.username)+'</div><div class=\"user-meta\">创建于 '+esc(when(u.created_at))+' · '+(Number(u.sessions||0)?fmt(u.sessions)+' 个活跃登录设备':'无新版登录会话')+'</div></div></div><div class=\"user-actions\"><button class=\"ghost sm js-devices\" type=\"button\" data-id=\"'+esc(u.id)+'\" data-name=\"'+esc(u.username)+'\">设备</button><button class=\"ghost sm js-reset\" type=\"button\" data-id=\"'+esc(u.id)+'\" data-name=\"'+esc(u.username)+'\">改密码</button><button class=\"danger sm js-del\" type=\"button\" data-id=\"'+esc(u.id)+'\" data-name=\"'+esc(u.username)+'\">删除</button></div></div>';\n  }).join('');\n  var today=st.sync.today||{added:0,updated:0};\n  var addr=location.origin;\n  function card(title,sub,extra,body){return '<section class=\"card\"><div class=\"card-head\"><div class=\"card-title\"><div><h2>'+title+'</h2><p class=\"card-sub\">'+sub+'</p></div></div>'+extra+'</div>'+body+'</section>';}\n  function view(id,title,body){return '<div class=\"view\" data-view=\"'+id+'\"><div class=\"head\"><h1>'+title+'</h1>'+(id==='home'?'<button class=\"btn js-sync\" type=\"button\" onclick=\"runSync()\" '+(running?'disabled':'')+'>'+ICO.sync+(running?'同步中…':'立即同步')+'</button>':'')+'</div>'+body+'</div>';}\n  var icons={home:ICO.server,tmdb:ICO.tmdb,users:ICO.users,system:ICO.sync};\n  var keep={};['nu','np','tmdbKey'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});\n  app.innerHTML='<div class=\"shell\"><aside class=\"side\"><div class=\"brand\"><span class=\"brand-mark\">'+ICO.play+'</span>FAKEMBY</div>'+\n  '<nav class=\"nav\">'+TABS.map(function(t){return '<a href=\"#'+t[0]+'\" data-tab=\"'+t[0]+'\">'+icons[t[0]]+'<span>'+t[1]+'</span></a>';}).join('')+'</nav>'+\n  '<div class=\"side-foot\"><span class=\"conn'+(running?' warn':'')+'\"><i></i>'+(running?'同步中':'运行中')+'</span><button class=\"icon-btn\" type=\"button\" onclick=\"logout()\" title=\"退出面板\">'+ICO.logout+'</button></div></aside><main>'+\n  view('home','概览',\n    '<div class=\"nums\"><div><span>条目总数</span><b>'+total+'</b></div><div><span>今日新增</span><b>'+fmt(today.added)+'</b></div><div><span>今日更新</span><b>'+fmt(today.updated)+'</b></div></div>'+\n    '<section class=\"card addr\"><div><span class=\"card-sub\">播放器里添加的服务器地址</span><code>'+esc(addr)+'</code></div><button class=\"ghost\" type=\"button\" onclick=\"copyAddr()\">复制</button></section>'+\n    card('媒体库','上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量','<span class=\"tag '+syncCls+'\">'+syncTag+'</span>',\n      '<div class=\"lib-list\"><div class=\"lib-row lib-head\"><span>名称</span><span class=\"lib-count\">条数</span><span>状态</span><span class=\"lib-watermark\">水位线</span></div>'+libRows+'</div><p class=\"form-msg err\" id=\"syncMsg\">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>'))+\n  view('tmdb','匹配',tmdbCard(st.tmdb))+\n  view('users','账号',\n    card('播放账号','在播放器里用这些账号登录','<span class=\"tag\">'+(st.users||[]).length+' 个</span>',users?'<div class=\"user-list\">'+users+'</div>':'<div class=\"empty\">还没有账号</div>')+\n    card('新建账号','密码至少 6 位','','<form class=\"form-grid\" onsubmit=\"addUser(event)\"><label class=\"field\"><span>用户名</span><input id=\"nu\" required></label><label class=\"field\"><span>密码</span><input id=\"np\" type=\"password\" autocomplete=\"new-password\" minlength=\"6\" required></label><button class=\"btn\" id=\"addUserBtn\" type=\"submit\">创建</button></form><p class=\"form-msg err\" id=\"uerr\"></p>'))+\n  view('system','系统',\n    card('服务器名称','显示在播放器的服务器列表里','','<form class=\"setting-row\" onsubmit=\"saveServerName(event)\"><label class=\"field\"><input id=\"serverNameInput\" maxlength=\"64\" value=\"'+esc(st.serverName||'')+'\"></label><button class=\"btn\" id=\"saveNameBtn\" type=\"submit\">保存</button></form><p class=\"form-msg\" id=\"nameMsg\"></p>')+\n    '<section class=\"card\" id=\"updateCard\"><div id=\"updateCardBody\"></div></section>'+\n    card('运行日志','每 5 秒刷新','<label class=\"check\"><input type=\"checkbox\" onchange=\"errOnly=this.checked;loadLogs()\" '+(errOnly?'checked':'')+'>只看异常</label><button class=\"ghost sm\" type=\"button\" onclick=\"loadLogs()\">刷新</button>','<div class=\"upd-log\" id=\"logBox\">加载中…</div>'))+\n  '</main></div>'+\n  '<div class=\"modal-mask\" id=\"modalMask\" hidden><div class=\"modal-card\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modalTitle\"><h3 id=\"modalTitle\"></h3><p id=\"modalDesc\"></p><label class=\"field\" id=\"modalField\" hidden><span id=\"modalLabel\">新密码</span><input id=\"modalInput\" type=\"password\" autocomplete=\"new-password\" placeholder=\"至少 6 位\"></label><p class=\"form-msg err\" id=\"modalErr\"></p><div class=\"modal-actions\"><button class=\"ghost\" id=\"modalCancel\" type=\"button\">取消</button><button class=\"btn\" id=\"modalOk\" type=\"button\">确认</button></div></div></div>'+\n  '<div class=\"modal-mask\" id=\"devicesMask\" hidden><div class=\"modal-card\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"devicesTitle\" style=\"width:min(100%,460px)\"><h3 id=\"devicesTitle\">登录设备</h3><div id=\"devicesBody\" style=\"margin-top:10px\"></div></div></div>'+\n  '<div class=\"toast\" id=\"toast\"></div>';\n  Object.keys(keep).forEach(function(id){var el=document.getElementById(id);if(el)el.value=keep[id];});\n  bindUserActions();\n  showTab();\n  clearTimeout(syncTimer);if(running)syncTimer=setTimeout(refreshWhenIdle,5000);\n  loadLogs();\n  updState=st.update||{};renderUpdateCard(updState);\n  var updPending=false;try{updPending=localStorage.getItem('fakemby_update_pending')==='1';}catch(e){}\n  if(updState.running||updPending)ensureUpdatePoll();else autoCheckUpdate();\n  if(tmdbSearched)renderTmdbResults(tmdbResults);\n}\ndocument.addEventListener('click',function(e){var dm=document.getElementById('devicesMask');if(dm&&e.target===dm)dm.hidden=true;});\nfunction copyAddr(){var v=location.origin;if(navigator.clipboard)navigator.clipboard.writeText(v).then(function(){toast('已复制');},function(){toast('复制失败，请手动复制','err');});else toast('HTTP 下无法自动复制，请手动选中','err');}\nvar logTimer=null,errOnly=false,syncTimer=null;\nvar TABS=[['home','概览'],['tmdb','匹配'],['users','账号'],['system','系统']];\nfunction showTab(){\n  var cur=location.hash.slice(1);if(!TABS.some(function(t){return t[0]===cur;}))cur='home';\n  document.querySelectorAll('[data-view]').forEach(function(v){v.classList.toggle('on',v.dataset.view===cur);});\n  document.querySelectorAll('[data-tab]').forEach(function(a){a.classList.toggle('on',a.dataset.tab===cur);});\n}\nwindow.addEventListener('hashchange',function(){showTab();window.scrollTo(0,0);});\nfunction refreshWhenIdle(){\n  var a=document.activeElement,busy=(a&&a.tagName==='INPUT')||document.querySelector('.modal-mask:not([hidden])')||document.hidden;\n  if(busy)syncTimer=setTimeout(refreshWhenIdle,5000);else main();\n}\nasync function loadLogs(){\n  var box=document.getElementById('logBox');if(!box)return;\n  try{\n    var d=await api('/panel/api/logs');\n    var lines=(d.items||[]).filter(function(it){return !errOnly||it.level!=='log';}).map(function(it){\n      var t=new Date(it.at);var p=function(n){return String(n).padStart(2,'0');};\n      return p(t.getHours())+':'+p(t.getMinutes())+':'+p(t.getSeconds())+' '+it.text;\n    });\n    box.textContent=lines.length?lines.join(String.fromCharCode(10)):'暂无日志';\n    box.scrollTop=box.scrollHeight;\n  }catch(e){box.textContent='日志加载失败：'+e.message;}\n  clearTimeout(logTimer);\n  logTimer=setTimeout(function(){if(document.hidden){logTimer=setTimeout(loadLogs,5000);}else loadLogs();},5000);\n}\nfunction bindUserActions(){\n  document.querySelectorAll('.js-devices').forEach(function(btn){btn.addEventListener('click',function(){openDevices(btn.dataset.id,btn.dataset.name);});});\n  document.querySelectorAll('.js-reset').forEach(function(btn){btn.addEventListener('click',function(){resetPw(btn.dataset.id,btn.dataset.name);});});\n  document.querySelectorAll('.js-del').forEach(function(btn){btn.addEventListener('click',function(){delUser(btn.dataset.id,btn.dataset.name);});});\n}\nvar modalResolve=null;\nfunction toast(msg,type){\n  var el=document.getElementById('toast');if(!el)return;\n  el.textContent=msg;el.className='toast show '+(type||'');\n  clearTimeout(toast._t);toast._t=setTimeout(function(){el.className='toast '+(type||'');},2200);\n}\nfunction openModal(opts){\n  return new Promise(function(resolve){\n    modalResolve=resolve;\n    var mask=document.getElementById('modalMask');\n    var field=document.getElementById('modalField');\n    var input=document.getElementById('modalInput');\n    var err=document.getElementById('modalErr');\n    var ok=document.getElementById('modalOk');\n    document.getElementById('modalTitle').textContent=opts.title||'';\n    document.getElementById('modalDesc').textContent=opts.desc||'';\n    document.getElementById('modalLabel').textContent=opts.label||'新密码';\n    err.textContent='';\n    ok.textContent=opts.okText||'确认';\n    ok.className=opts.danger?'danger':'btn';\n    if(opts.input){field.hidden=false;input.value='';input.placeholder=opts.placeholder||'';input.minLength=opts.minLength||0;input.type=opts.inputType||'password';input.autocomplete=opts.inputType==='text'?'off':'new-password';}\n    else field.hidden=true;\n    mask.hidden=false;\n    document.getElementById('modalCancel').onclick=function(){closeModal(null);};\n    mask.onclick=function(e){if(e.target===mask)closeModal(null);};\n    ok.onclick=function(){\n      if(opts.input){\n        var v=input.value;\n        if(!v){err.textContent=opts.emptyMsg||'内容不能为空';input.focus();return;}\n        if(opts.minLength&&v.length<opts.minLength){err.textContent='密码至少 '+opts.minLength+' 位';input.focus();return;}\n        closeModal(v);\n      }else closeModal(true);\n    };\n    if(opts.input)setTimeout(function(){input.focus();},30);\n  });\n}\nfunction closeModal(value){\n  var mask=document.getElementById('modalMask');if(mask)mask.hidden=true;\n  var r=modalResolve;modalResolve=null;if(r)r(value);\n}\nasync function addUser(e){\n  e.preventDefault();\n  var username=document.getElementById('nu').value.trim();\n  var password=document.getElementById('np').value;\n  var btn=document.getElementById('addUserBtn');\n  var err=document.getElementById('uerr');\n  err.textContent='';\n  if(!username||!password){err.textContent='用户名和密码不能为空';return;}\n  btn.disabled=true;btn.textContent='创建中…';\n  try{await api('/panel/api/users',{method:'POST',body:JSON.stringify({username:username,password:password})});await main();}\n  catch(ex){err.textContent=ex.message;btn.disabled=false;btn.textContent='创建账号';}\n}\nasync function delUser(id,name){\n  var ok=await openModal({title:'删除账号',desc:'删除「'+name+'」后，该账号将无法再登录播放器。',okText:'删除',danger:true});\n  if(!ok)return;\n  try{await api('/panel/api/users/'+encodeURIComponent(id),{method:'DELETE'});await main();toast('账号已删除','ok');}\n  catch(ex){toast(ex.message,'err');}\n}\nasync function resetPw(id,name){\n  var pw=await openModal({title:'修改密码',desc:'为「'+name+'」设置新的播放器登录密码。',input:true,label:'新密码',placeholder:'至少 6 位',emptyMsg:'新密码不能为空',okText:'保存',minLength:6});\n  if(pw===null)return;\n  try{await api('/panel/api/users/'+encodeURIComponent(id)+'/password',{method:'POST',body:JSON.stringify({password:pw})});toast('密码已修改，该账号需重新登录播放器','ok');}\n  catch(ex){toast(ex.message,'err');}\n}\nasync function runSync(){\n  var btn=document.querySelector('.js-sync');\n  var msg=document.getElementById('syncMsg');\n  if(btn){btn.disabled=true;btn.innerHTML=ICO.sync+' 同步中…';}\n  if(msg)msg.textContent='';\n  try{await api('/panel/api/sync',{method:'POST'});setTimeout(main,1200);}\n  catch(ex){if(msg)msg.textContent=ex.message;if(btn){btn.disabled=false;btn.innerHTML=ICO.sync+' 立即同步';}}\n}\nasync function saveServerName(e){\n  e.preventDefault();\n  var input=document.getElementById('serverNameInput');\n  var btn=document.getElementById('saveNameBtn');\n  var msg=document.getElementById('nameMsg');\n  var name=input.value.trim();\n  msg.className='form-msg';msg.textContent='';\n  if(!name){msg.textContent='服务器名称不能为空';msg.classList.add('err');input.focus();return;}\n  btn.disabled=true;btn.textContent='保存中…';\n  try{\n    var d=await api('/panel/api/server-name',{method:'POST',body:JSON.stringify({serverName:name})});\n    if(state)state.serverName=d.serverName;\n    \n    input.value=d.serverName;msg.textContent='已保存，客户端重新连接后可见';msg.classList.add('ok');\n  }catch(ex){msg.textContent=ex.message;msg.classList.add('err');}\n  finally{btn.disabled=false;btn.textContent='保存名称';}\n}\nasync function logout(){try{await api('/panel/api/logout',{method:'POST'});}catch(e){}loginView();}\nmain();\n</script></body></html>";
 async function handlePanel(req, res, path, method) {
   let m;
   if (path === '/' || path === '/panel' || path === '/web' || path.startsWith('/web/'))
