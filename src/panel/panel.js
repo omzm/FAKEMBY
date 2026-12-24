@@ -43,7 +43,7 @@ function tmdbTypeLabel(type){return ({1:'电影',2:'连续剧',3:'综艺',4:'动
 function tmdbCard(t){
   t=t||{};var full=t.full||{},inc=t.incremental||{};
   var enabled=!!t.enabled,keySet=!!t.keySet;
-  var eligible=Number(t.eligible||0),matched=Number(t.matched||0);
+  var eligible=Number(t.eligible||0),matched=Number(t.matched||0),matchedToday=Number(t.matchedToday||0);
   var pct=eligible?Math.min(100,Math.round(matched*100/eligible)):0;
   var running=!!full.running,done=!!full.done,started=!!full.started;
   var tag=enabled?(running?'全量匹配中':(keySet?'已开启':'缺少 Key')):'未开启';
@@ -59,7 +59,7 @@ function tmdbCard(t){
     '<form class="setting-row" onsubmit="saveTmdbKey(event)"><label class="field"><span>TMDB API Key</span><input id="tmdbKey" type="password" autocomplete="off" placeholder="'+(keySet?'已配置，留空不修改':'填写 v3 API Key 或 v4 Read Token')+'"></label><button class="btn" id="tmdbKeyBtn" type="submit">保存 Key</button></form>'+
     '<p class="hint">Key 加密保存在本机，不回显。首次开启自动全量匹配，之后只补新增条目。</p>'+
     (!enabled?(err?'<p class="form-msg err">'+esc(err)+'</p>':'')+'</section>':
-    '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已匹配 <b>'+fmt(matched)+'</b> / '+fmt(eligible)+' 条</span><span>'+pct+'%</span></div><div class="tmdb-bar"><i style="width:'+pct+'%"></i></div></div>'+
+    '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已匹配 <b>'+fmt(matched)+'</b> / '+fmt(eligible)+' 条 <span style="color:#e5484d">今日 +'+fmt(matchedToday)+'</span></span><span>'+pct+'%</span></div><div class="tmdb-bar"><i style="width:'+pct+'%"></i></div></div>'+
     '<div class="tmdb-state"><span>'+fullLabel+' · '+fullDetail+'</span><span>'+(running&&full.current?'正在：'+esc(full.current):'')+'</span></div>'+
     '<div class="tmdb-actions"><button class="btn" type="button" onclick="startTmdbFull()" '+(running||!enabled?'disabled':'')+'>'+startLabel+'</button><button class="ghost" type="button" onclick="stopTmdbFull()" '+(running?'':'disabled')+'>停止全量</button><button class="ghost" type="button" onclick="retryTmdbFailed()" '+(retryRunning||!enabled||!keySet||failed<=0?'disabled':'')+'>'+(retryRunning?'重试中 '+fmt(retry.processed||0)+'/'+fmt(retry.total||failed):'重试失败项 '+fmt(failed))+'</button>'+(retryRunning?'<button class="ghost" type="button" onclick="stopTmdbRetry()">停止重试</button>':'')+'<button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
     (failed>0||retryRunning?'<div class="tmdb-state"><span>待重试 <b>'+fmt(failed)+'</b> 条'+(retryRunning?' · 重试已处理 '+fmt(retry.processed||0)+'，成功 '+fmt(retry.matched||0):'')+'</span><span>'+(retry.current?'正在：'+esc(retry.current):'')+'</span></div>':'')+

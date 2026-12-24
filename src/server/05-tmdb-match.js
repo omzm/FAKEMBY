@@ -83,10 +83,16 @@ function tmdbMatchedCount() {
   if (!db) return 0;
   return Number(db.prepare(`SELECT COUNT(*) c FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 ${tmdbTypeSql()}`).get().c);
 }
+function tmdbMatchedTodayCount() {
+  if (!db) return 0;
+  const now = new Date();
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  return Number(db.prepare(`SELECT COUNT(*) c FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 ${tmdbTypeSql()} AND m.matched_at >= ?`).get(start).c);
+}
 function tmdbStatus() {
   return {
     enabled: TMDB_ENABLED, keySet: !!TMDB_KEY, keyFromEnv: !!TMDB_KEY_ENV,
-    eligible: tmdbEligibleCount(), matched: tmdbMatchedCount(), failedCount: tmdbFailedCount(),
+    eligible: tmdbEligibleCount(), matched: tmdbMatchedCount(), matchedToday: tmdbMatchedTodayCount(), failedCount: tmdbFailedCount(),
     failedItems: tmdbFailedItems(20),
     retry: { running: tmdbRetry.running, processed: tmdbRetry.processed, matched: tmdbRetry.matched,
       failed: tmdbRetry.failed, total: tmdbRetry.total, current: tmdbRetry.current,
