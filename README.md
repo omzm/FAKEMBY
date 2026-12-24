@@ -8,20 +8,12 @@
 添加到 Infuse / VidHub / SenPlayer / Rex 等支持 Emby 的播放器里浏览和播放。
 零 npm 依赖，Node ≥22.5 即可运行（`server.js` + `updater.js` + 内置 `node:sqlite`）。
 
-主要能力：本地 SQLite 全量/增量同步、增量断点续跑、定期全量删除对账、元数据变更更新、
-FTS5 中文搜索、播放器 SortBy 排序、TMDB 聚合匹配（季数/失败重试/密钥加密）、
-多用户设备级会话、海报代理 SSRF 防护、播放流探测，以及面板一键**事务式在线更新**。
+主要能力：
 
-## 目录结构
-
-```
-src/server/   服务端源码，按编号顺序拼接
-src/panel/    管理面板（index.html / panel.css / panel.js）
-build.js      生成 server.js
-server.js     发布文件（自动生成，不要直接改）
-```
-
-改完 `src/` 后运行 `npm run build && npm test`。
+- **浏览与播放**：电影 / 连续剧 / 动漫 / 综艺 / 短剧 / 体育，多线路 m3u8 直连，继续观看、收藏、观看记录。
+- **本地媒体库**：SQLite 全量 + 增量同步，断点续跑，FTS5 中文搜索，TMDB 聚合匹配。
+- **管理面板**：概览（条目、媒体库、服务器地址）、匹配、账号（多账号与设备管理）、系统（改名、在线更新、日志），支持深色模式和手机访问。
+- **运维**：一键安装、Docker、事务式在线更新（失败自动回滚）。
 
 ## 一键部署（VPS，推荐）
 
@@ -54,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/omzm/FAKEMBY/main/install.sh | bash
 
 ### 在线更新（面板一键）
 
-`install.sh` 安装或直接 `node server.js` 运行后，面板首页有「版本与在线更新」卡片：
+`install.sh` 安装或直接 `node server.js` 运行后，面板「系统」页有「在线更新」卡片：
 
 - 「检查更新」读取 GitHub 仓库 `main` 最新提交与 `VERSION`，显示更新日志。
 - 「立即更新」会启动**独立于 Web 进程的后台更新 helper**：下载固定 commit →
@@ -178,7 +170,7 @@ PANEL_PASSWORD=你的面板密码 TOKEN_SECRET=$(openssl rand -hex 32) node serv
   `Items` 支持 `SortBy` 白名单：`SortName`（标题）、`DateCreated`（入库时间）、
   `CommunityRating`（评分）、`ProductionYear`（年份）、`PremiereDate`/`DateModified`
   （源站更新时间）、`Random`；`SortOrder` 支持 Ascending/Descending，未知值回落源站更新序。
-- **状态查看**：面板首页看各库条数/同步状态/水位线；登录后 `GET /Sync/Status` 看 JSON，
+- **状态查看**：面板「概览」页看各库条数/同步状态/水位线；登录后 `GET /Sync/Status` 看 JSON，
   `POST /Sync/Run` 手动触发一轮。日志每轮打印 `[sync] ...`。
 - Node <22.5 没有 `node:sqlite` 时自动降级为纯实时模式（无本地库、无后台同步），日志会提示。
 
