@@ -71,3 +71,11 @@ test('观看历史和 Ids 查询', async () => {
   const r = await (await get('/Items?Ids=czzy-vod-201,bad,czzy-ep-201-1')).json();
   assert.deepStrictEqual(r.Items.map(x => x.Id), ['czzy-vod-201', 'czzy-ep-201-1']);
 });
+test('今日入库接口需要面板登录', async () => {
+  assert.strictEqual((await fetch(base + '/panel/api/today')).status, 401);
+  const login = await fetch(base + '/panel/api/login', { method: 'POST', body: JSON.stringify({ password: 'panel-password' }) });
+  const headers = { cookie: login.headers.get('set-cookie').split(';')[0] };
+  const d = await (await fetch(base + '/panel/api/today', { headers })).json();
+  assert.ok(Array.isArray(d.items));
+  assert.strictEqual(d.keySet, false);
+});

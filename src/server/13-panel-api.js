@@ -1,4 +1,40 @@
 /*@PANEL@*/
+/* 今日入库：海报一律取自 TMDB。未匹配的条目在看到时顺手匹配一次（失败过的不反复请求）。 */
+const tmdbPosterCache = new Map(); // "type/id/season" -> poster_path
+async function tmdbPosterPath(vod) {
+  let match = tmdbMap.get(Number(vod.vod_id));
+  if (!match && TMDB_ENABLED && TMDB_TYPES.includes(parentTypeOf(vod)) &&
+      !db.prepare('SELECT 1 FROM tmdb_failed WHERE vod_id=?').get(Number(vod.vod_id))) {
+    match = await tmdbMatchVod(vod);
+  }
+  if (!match) return '';
+  const season = match.mediaType === 'tv' ? Number(match.season) || 0 : 0;
+  const key = match.mediaType + '/' + match.tmdbId + '/' + season;
+  if (tmdbPosterCache.has(key)) return tmdbPosterCache.get(key);
+  let poster = '';
+  if (season > 1) {
+    try { poster = (await tmdbGet('/tv/' + match.tmdbId + '/season/' + season, { language: 'zh-CN' })).poster_path || ''; }
+    catch (e) { if (e.status !== 404) throw e; }
+  }
+  if (!poster) poster = (await tmdbGet('/' + match.mediaType + '/' + match.tmdbId, { language: 'zh-CN' })).poster_path || '';
+  if (tmdbPosterCache.size > 2000) tmdbPosterCache.clear();
+  tmdbPosterCache.set(key, poster);
+  return poster;
+}
+function todayItems(type, start) {
+  if (!db) return { items: [], total: 0, libraries: [] };
+  const since = new Date(); since.setHours(0, 0, 0, 0);
+  const counts = db.prepare('SELECT type_id_1 t, COUNT(*) c FROM items WHERE first_seen_at>=? GROUP BY type_id_1').all(since.getTime());
+  const libraries = LIBRARIES.map(l => ({ type: l.type, name: l.name,
+    count: Number((counts.find(r => Number(r.t) === l.type) || {}).c || 0) })).filter(l => l.count);
+  const where = 'WHERE first_seen_at>=?' + (type ? ' AND type_id_1=?' : '');
+  const args = type ? [since.getTime(), type] : [since.getTime()];
+  const total = Number(db.prepare('SELECT COUNT(*) c FROM items ' + where).get(...args).c);
+  const rows = db.prepare('SELECT json, first_seen_at FROM items ' + where +
+    ' ORDER BY first_seen_at DESC, vod_id DESC LIMIT 60 OFFSET ?').all(...args, start);
+  return { total, libraries, items: rows.map(rowToVod).map(v => ({ vodId: Number(v.vod_id), name: clean(v.vod_name),
+    year: Number(String(v.vod_year || '').slice(0, 4)) || 0, remarks: clean(v.vod_remarks), addedAt: v._first_seen_at })) };
+}
 async function handlePanel(req, res, path, method) {
   let m;
   if (path === '/' || path === '/panel' || path === '/web' || path.startsWith('/web/'))
@@ -33,6 +69,25 @@ async function handlePanel(req, res, path, method) {
       update: updater.publicSnapshot(DATA_DIR, SERVER_VERSION),
       users: listUsers().map(u => ({ id: u.id, username: u.username, created_at: u.created_at,
         sessions: sessCount.get(u.id) || 0 })) });
+  }
+  if (path === '/panel/api/today' && method === 'GET') {
+    const q = new URL(req.url, 'http://localhost').searchParams;
+    return send(res, 200, { ...todayItems(Number(q.get('type')) || 0, Math.max(0, Number(q.get('start')) || 0)), keySet: !!TMDB_KEY });
+  }
+  if ((m = /^\/panel\/api\/poster\/(\d+)$/.exec(path)) && method === 'GET') {
+    const vod = localVod(m[1]);
+    if (!vod || !TMDB_KEY) return send(res, 404, null);
+    try {
+      const poster = await tmdbPosterPath(vod);
+      if (!poster) return send(res, 404, null);
+      const got = await safeImageFetch('https://image.tmdb.org/t/p/w342' + poster);
+      res.writeHead(200, { 'Content-Type': got.contentType, 'Content-Length': got.buf.length,
+        'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
+      return res.end(got.buf);
+    } catch (e) {
+      console.error('[tmdb] poster #' + m[1] + ':', e.message);
+      return send(res, 404, null);
+    }
   }
   if (path === '/panel/api/logs' && method === 'GET') {
     return send(res, 200, { items: LOG_BUF.slice(-300) });
