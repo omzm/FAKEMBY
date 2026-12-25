@@ -356,7 +356,7 @@ async function loadToday(more){
     }).join('');
     box.innerHTML=(d.keySet?'':'<p class="hint">还没有配置 TMDB API Key，到<a href="#tmdb">匹配</a>页填写后即可显示海报。</p>')+
       '<div class="chips">'+chips+'</div>'+
-      (cards?'<div class="posters">'+cards+'</div>':'<div class="empty">今天还没有新入库的影视</div>')+
+      (cards?'<div class="posters">'+cards+'</div>':'<div class="empty">今天还没有匹配到的影视</div>')+
       (todayList.length<d.total?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadToday(true)">加载更多</button></div>':'');
   }catch(e){if(seq===todaySeq)box.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
 }

@@ -1,12 +1,8 @@
 /*@PANEL@*/
-/* 今日入库：海报一律取自 TMDB。未匹配的条目在看到时顺手匹配一次（失败过的不反复请求）。 */
+/* 今日入库：只列匹配结果，海报一律取自 TMDB。 */
 const tmdbPosterCache = new Map(); // "type/id/season" -> poster_path
 async function tmdbPosterPath(vod) {
-  let match = tmdbMap.get(Number(vod.vod_id));
-  if (!match && TMDB_ENABLED && TMDB_TYPES.includes(parentTypeOf(vod)) &&
-      !db.prepare('SELECT 1 FROM tmdb_failed WHERE vod_id=?').get(Number(vod.vod_id))) {
-    match = await tmdbMatchVod(vod);
-  }
+  const match = tmdbMap.get(Number(vod.vod_id));
   if (!match) return '';
   const season = match.mediaType === 'tv' ? Number(match.season) || 0 : 0;
   const key = match.mediaType + '/' + match.tmdbId + '/' + season;
@@ -21,19 +17,23 @@ async function tmdbPosterPath(vod) {
   tmdbPosterCache.set(key, poster);
   return poster;
 }
+/* 与「匹配」页的“今日 +N”同一口径：今天写入匹配结果（matched_at）的条目。 */
 function todayItems(type, start) {
   if (!db) return { items: [], total: 0, libraries: [] };
   const since = new Date(); since.setHours(0, 0, 0, 0);
-  const counts = db.prepare('SELECT type_id_1 t, COUNT(*) c FROM items WHERE first_seen_at>=? GROUP BY type_id_1').all(since.getTime());
+  const from = 'FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 ' + tmdbTypeSql() + ' AND m.matched_at>=?';
+  const counts = db.prepare('SELECT i.type_id_1 t, COUNT(*) c ' + from + ' GROUP BY i.type_id_1').all(since.getTime());
   const libraries = LIBRARIES.map(l => ({ type: l.type, name: l.name,
     count: Number((counts.find(r => Number(r.t) === l.type) || {}).c || 0) })).filter(l => l.count);
-  const where = 'WHERE first_seen_at>=?' + (type ? ' AND type_id_1=?' : '');
+  const total = counts.reduce((n, r) => n + (!type || Number(r.t) === type ? Number(r.c) : 0), 0);
   const args = type ? [since.getTime(), type] : [since.getTime()];
-  const total = Number(db.prepare('SELECT COUNT(*) c FROM items ' + where).get(...args).c);
-  const rows = db.prepare('SELECT json, first_seen_at FROM items ' + where +
-    ' ORDER BY first_seen_at DESC, vod_id DESC LIMIT 60 OFFSET ?').all(...args, start);
-  return { total, libraries, items: rows.map(rowToVod).map(v => ({ vodId: Number(v.vod_id), name: clean(v.vod_name),
-    year: Number(String(v.vod_year || '').slice(0, 4)) || 0, remarks: clean(v.vod_remarks), addedAt: v._first_seen_at })) };
+  const rows = db.prepare('SELECT i.json, i.first_seen_at, m.matched_at ' + from + (type ? ' AND i.type_id_1=?' : '') +
+    ' ORDER BY m.matched_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?').all(...args, start);
+  return { total, libraries, items: rows.map(r => {
+    const v = rowToVod(r);
+    return { vodId: Number(v.vod_id), name: clean(v.vod_name), year: Number(String(v.vod_year || '').slice(0, 4)) || 0,
+      remarks: clean(v.vod_remarks), addedAt: Number(r.matched_at) };
+  }) };
 }
 async function handlePanel(req, res, path, method) {
   let m;
