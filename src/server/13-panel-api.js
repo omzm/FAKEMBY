@@ -1,5 +1,5 @@
 /*@PANEL@*/
-/* 今日入库：只列匹配结果，海报一律取自 TMDB。 */
+/* 今日入库页的海报一律取自 TMDB。 */
 const tmdbPosterCache = new Map(); // "type/id/season" -> poster_path
 async function tmdbPosterPath(vod) {
   const match = tmdbMap.get(Number(vod.vod_id));
@@ -17,22 +17,24 @@ async function tmdbPosterPath(vod) {
   tmdbPosterCache.set(key, poster);
   return poster;
 }
-/* 与「匹配」页的“今日 +N”同一口径：今天写入匹配结果（matched_at）的条目。 */
-function todayItems(type, start) {
+/* 两个口径：默认按入库时间（first_seen_at）；matched=true 与「匹配」页的“今日 +N”一致（matched_at）。 */
+function todayItems(type, start, matched) {
   if (!db) return { items: [], total: 0, libraries: [] };
   const since = new Date(); since.setHours(0, 0, 0, 0);
-  const from = 'FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 ' + tmdbTypeSql() + ' AND m.matched_at>=?';
+  const time = matched ? 'm.matched_at' : 'i.first_seen_at';
+  const from = 'FROM items i ' + (matched ? 'JOIN tmdb_matches m ON m.vod_id=i.vod_id ' : '') +
+    'WHERE ' + time + '>=?' + (matched ? ' AND i.type_id_1 ' + tmdbTypeSql() : '');
   const counts = db.prepare('SELECT i.type_id_1 t, COUNT(*) c ' + from + ' GROUP BY i.type_id_1').all(since.getTime());
   const libraries = LIBRARIES.map(l => ({ type: l.type, name: l.name,
     count: Number((counts.find(r => Number(r.t) === l.type) || {}).c || 0) })).filter(l => l.count);
   const total = counts.reduce((n, r) => n + (!type || Number(r.t) === type ? Number(r.c) : 0), 0);
   const args = type ? [since.getTime(), type] : [since.getTime()];
-  const rows = db.prepare('SELECT i.json, i.first_seen_at, m.matched_at ' + from + (type ? ' AND i.type_id_1=?' : '') +
-    ' ORDER BY m.matched_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?').all(...args, start);
+  const rows = db.prepare('SELECT i.json, i.first_seen_at, ' + time + ' AS at ' + from + (type ? ' AND i.type_id_1=?' : '') +
+    ' ORDER BY ' + time + ' DESC, i.vod_id DESC LIMIT 60 OFFSET ?').all(...args, start);
   return { total, libraries, items: rows.map(r => {
     const v = rowToVod(r);
     return { vodId: Number(v.vod_id), name: clean(v.vod_name), year: Number(String(v.vod_year || '').slice(0, 4)) || 0,
-      remarks: clean(v.vod_remarks), addedAt: Number(r.matched_at) };
+      remarks: clean(v.vod_remarks), addedAt: Number(r.at) };
   }) };
 }
 async function handlePanel(req, res, path, method) {
@@ -72,7 +74,7 @@ async function handlePanel(req, res, path, method) {
   }
   if (path === '/panel/api/today' && method === 'GET') {
     const q = new URL(req.url, 'http://localhost').searchParams;
-    return send(res, 200, { ...todayItems(Number(q.get('type')) || 0, Math.max(0, Number(q.get('start')) || 0)), keySet: !!TMDB_KEY });
+    return send(res, 200, { ...todayItems(Number(q.get('type')) || 0, Math.max(0, Number(q.get('start')) || 0), q.get('matched') === '1'), keySet: !!TMDB_KEY });
   }
   if ((m = /^\/panel\/api\/poster\/(\d+)$/.exec(path)) && method === 'GET') {
     const vod = localVod(m[1]);
