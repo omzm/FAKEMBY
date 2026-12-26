@@ -1055,31 +1055,32 @@ async function runTmdbRetryFailed() {
   tmdbRetry.running = true; tmdbRetry.stopRequested = false;
   tmdbRetry.processed = 0; tmdbRetry.matched = 0; tmdbRetry.failed = 0;
   tmdbRetry.error = ''; tmdbRetry.startedAt = new Date().toISOString(); tmdbRetry.finishedAt = null;
-  tmdbRetry.total = tmdbFailedCount();
+  /* 开始时先把失败列表快照下来，只跑一遍：以前是每轮重查 tmdb_failed，
+     匹配不上的条目一直留在表里，下一轮又被选出来，永远跑不完。 */
+  const ids = db.prepare(`SELECT f.vod_id FROM tmdb_failed f JOIN items i ON i.vod_id=f.vod_id
+    ORDER BY f.updated_at ASC`).all().map(r => Number(r.vod_id));
+  tmdbRetry.total = ids.length;
   console.log('[tmdb] retry failed start: total=' + tmdbRetry.total);
   try {
-    while (TMDB_ENABLED && !tmdbRetry.stopRequested) {
-      const rows = db.prepare(`SELECT i.vod_id, i.json FROM tmdb_failed f JOIN items i ON i.vod_id=f.vod_id
-        ORDER BY f.updated_at ASC LIMIT 30`).all();
-      if (!rows.length) break;
-      for (const row of rows) {
-        if (!TMDB_ENABLED || tmdbRetry.stopRequested) break;
-        const vod = rowToVod({ json: row.json, first_seen_at: Date.now() });
-        tmdbRetry.current = clean(vod.vod_name);
-        tmdbRetry.processed++;
-        try {
-          if (tmdbMap.has(Number(row.vod_id))) { tmdbClearFailed(row.vod_id); continue; }
-          const match = await tmdbMatchVod(vod);
-          if (match) { tmdbRetry.matched++; tmdbClearFailed(row.vod_id); }
-          else tmdbRetry.failed++;
-        } catch (e) {
-          tmdbRetry.failed++; tmdbRetry.error = e.message;
-          tmdbMarkFailed(row.vod_id, e.message);
-          if (e.status === 401) tmdbRetry.stopRequested = true;
-          console.error('[tmdb] retry failed #' + row.vod_id + ':', e.message);
-        }
-        await tmdbSleep(TMDB_DELAY_MS);
+    for (const vodId of ids) {
+      if (!TMDB_ENABLED || tmdbRetry.stopRequested) break;
+      const row = db.prepare('SELECT json FROM items WHERE vod_id=?').get(vodId);
+      if (!row) { tmdbClearFailed(vodId); continue; }
+      const vod = rowToVod({ json: row.json, first_seen_at: Date.now() });
+      tmdbRetry.current = clean(vod.vod_name);
+      tmdbRetry.processed++;
+      try {
+        if (tmdbMap.has(vodId)) { tmdbClearFailed(vodId); continue; }
+        const match = await tmdbMatchVod(vod);
+        if (match) { tmdbRetry.matched++; tmdbClearFailed(vodId); }
+        else tmdbRetry.failed++;
+      } catch (e) {
+        tmdbRetry.failed++; tmdbRetry.error = e.message;
+        tmdbMarkFailed(vodId, e.message);
+        if (e.status === 401) tmdbRetry.stopRequested = true;
+        console.error('[tmdb] retry failed #' + vodId + ':', e.message);
       }
+      await tmdbSleep(TMDB_DELAY_MS);
     }
     console.log('[tmdb] retry failed done: processed=' + tmdbRetry.processed + ' matched=' + tmdbRetry.matched);
   } catch (e) {
