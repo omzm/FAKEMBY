@@ -658,6 +658,7 @@ function epCount(vod) {
 const tmdbSleep = ms => new Promise(r => setTimeout(r, ms));
 const tmdbSearchCache = new Map();
 const tmdbSeasonCache = new Map();
+const tmdbSeriesCache = new Map();
 
 function tmdbKeyOf(k) {
   const key = String(k == null ? TMDB_KEY : k).trim().replace(/^Bearer\s+/i, '').trim();
@@ -815,6 +816,25 @@ async function tmdbSeasonYear(tvId, season) {
   tmdbSeasonCache.set(key, year);
   return year;
 }
+async function tmdbSeriesSpan(tvId) {
+  /* 整部剧的播出跨度 {min, max}（年）：取各季（不含第 0 季特别篇）播出年与首播年
+     的最小/最大值。季年份对不上或没填时用它兜底；没有任何年份信息时返回 null。 */
+  const key = String(tvId);
+  if (tmdbSeriesCache.has(key)) return tmdbSeriesCache.get(key);
+  let span = null;
+  try {
+    const d = await tmdbGet('/tv/' + tvId, { language: 'zh-CN' });
+    const years = (d.seasons || [])
+      .filter(s => Number(s.season_number) !== 0)
+      .map(s => tmdbYearOf(s.air_date)).filter(y => y > 0);
+    const first = tmdbYearOf(d.first_air_date);
+    if (first > 0) years.push(first);
+    if (years.length) span = { min: Math.min(...years), max: Math.max(...years) };
+  } catch (e) { if (e.status !== 404) throw e; }
+  if (tmdbSeriesCache.size > 200) tmdbSeriesCache.clear();
+  tmdbSeriesCache.set(key, span);
+  return span;
+}
 function tmdbSeriesTitle(value) {
   /* 连续剧“剧名第X季：副标题”：副标题会污染搜索词，TMDB 搜不到。
      只取第X季/期之前的剧名作为兜底查询（仅 TV；电影的“第X部”不适用）。 */
@@ -880,8 +900,19 @@ async function tmdbAutoMatch(vod) {
         expectedYear = await tmdbSeasonYear(item.id, season);
         if (expectedYear === null) continue;
       }
-      if (expectedYear && year && Math.abs(year - expectedYear) > 1) continue;
-      if (!expectedYear && firstYear && year && year < firstYear - 1) continue;
+      if (year && expectedYear && Math.abs(year - expectedYear) > 1) {
+        /* 季年份对不上：再看源站年份落不落在整部剧的播出跨度里。
+           源站年份经常写错（入库年/最近更新年），只认单季年份会把对的条目筛掉
+           （如 超飞 S2 源站 2022，71026 S2 是 2017）。 */
+        const span = await tmdbSeriesSpan(item.id);
+        if (!span || year < span.min || year > span.max) continue;
+      } else if (year && !expectedYear) {
+        /* 该季没有播出年（或条目没有首播年）：同样用整部剧的跨度兜底，
+           而不是像以前那样直接放行（123880 超级飞侠大百科 S2 无播出年就是这么赢的）。 */
+        const span = await tmdbSeriesSpan(item.id);
+        if (span && (year < span.min || year > span.max)) continue;
+        if (!span && firstYear && year < firstYear - 1) continue;
+      }
     } else if (firstYear && year && Math.abs(year - firstYear) > 1) continue;
     const diff = year && expectedYear ? Math.abs(year - expectedYear) : 999;
     if (score > bestScore || (score === bestScore && diff < bestYearDiff)) {
