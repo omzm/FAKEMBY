@@ -131,3 +131,7 @@ input{height:42px;border-radius:10px}input:focus{outline:0;border-color:var(--ac
 .posters.solo .poster b{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:15px;line-height:1.4}
 .posters.solo .poster small{white-space:normal;font-size:12px;line-height:1.5}
 @media(max-width:700px){.posters.few{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* 今日入库切换筛选：旧列表淡出、新列表淡入，点下去立刻有反馈 */
+.posters{transition:opacity .18s ease,transform .18s ease}
+#todayBox.switching .posters{opacity:.32;transform:translateY(4px)}
+@media(prefers-reduced-motion:reduce){#todayBox.switching .posters{opacity:1;transform:none}}

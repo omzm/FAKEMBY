@@ -338,7 +338,7 @@ async function main(){
 document.addEventListener('click',function(e){var dm=document.getElementById('devicesMask');if(dm&&e.target===dm)dm.hidden=true;});
 function copyAddr(){var v=location.origin;if(navigator.clipboard)navigator.clipboard.writeText(v).then(function(){toast('已复制');},function(){toast('复制失败，请手动复制','err');});else toast('HTTP 下无法自动复制，请手动选中','err');}
 var logTimer=null,errOnly=false,syncTimer=null;
-var todayType=0,todayList=[],todaySeq=0,todayMatched=false;
+var todayType=0,todayList=[],todaySeq=0,todayMatched=false,todayCache={};
 function todayTitle(){return todayMatched?'今日匹配入库':'今日入库';}
 function switchToday(){
   todayMatched=!todayMatched;todayType=0;todayList=[];
@@ -348,28 +348,42 @@ function switchToday(){
   document.getElementById('todayBox').innerHTML='<div class="empty">加载中…</div>';
   window.scrollTo(0,0);loadToday();
 }
+function renderToday(d,more){
+  var box=document.getElementById('todayBox');if(!box)return;
+  todayList=more?todayList.concat(d.items):d.items;
+  var all=d.libraries.reduce(function(n,l){return n+l.count;},0);
+  var chips=[{type:0,name:'全部',count:all}].concat(d.libraries).map(function(l){
+    return '<button type="button" data-type="'+Number(l.type)+'" class="ghost sm'+(l.type===todayType?' on':'')+'" aria-pressed="'+(l.type===todayType)+'" onclick="todayType='+Number(l.type)+';loadToday()">'+esc(l.name)+' '+fmt(l.count)+'</button>';
+  }).join('');
+  var cards=todayList.map(function(it){
+    var t=new Date(it.addedAt),p=function(n){return String(n).padStart(2,'0');};
+    return '<figure class="poster" data-vod="'+Number(it.vodId)+'" role="button" tabindex="0" aria-label="查看 '+esc(it.name)+'"><div><span>'+esc(it.name)+'</span>'+(d.keySet?'<img loading="lazy" alt="" src="/panel/api/poster/'+Number(it.vodId)+'" onerror="this.remove()">':'')+'</div>'+
+      '<figcaption><b title="'+esc(it.name)+'">'+esc(it.name)+'</b><small>'+'<em style="font-style:normal">'+(it.year?esc(it.year)+' · ':'')+'</em>'+esc(it.remarks||'')+'<em style="font-style:normal"> · '+p(t.getHours())+':'+p(t.getMinutes())+'</em></small></figcaption></figure>';
+  }).join('');
+  var cls=d.total===1?' solo':(d.total===2?' few':'');
+  box.innerHTML=(d.keySet?'':'<p class="hint">还没有配置 TMDB API Key，到<a href="#tmdb">匹配</a>页填写后即可显示海报。</p>')+
+    '<div class="chips">'+chips+'</div>'+
+    (cards?'<div class="posters'+cls+'">'+cards+'</div>':'<div class="empty">'+(todayMatched?'今天还没有匹配到的影视':'今天还没有新入库的影视')+'</div>')+
+    (todayList.length<d.total?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadToday(true)">加载更多</button></div>':'');
+  requestAnimationFrame(function(){box.classList.remove('switching');});
+}
 async function loadToday(more){
   var box=document.getElementById('todayBox');if(!box)return;
   var seq=++todaySeq;
+  var key=(todayMatched?1:0)+':'+todayType;
+  if(!more){
+    /* 点筛选先立刻高亮、不等网络；旧列表先淡出，新列表淡入；60 秒内切回来直接用缓存 */
+    box.querySelectorAll('.chips button').forEach(function(b){var on=Number(b.dataset.type)===todayType;b.classList.toggle('on',on);b.setAttribute('aria-pressed',String(on));});
+    box.classList.add('switching');
+    var hit=todayCache[key];
+    if(hit&&Date.now()-hit.at<60000){if(seq===todaySeq)renderToday(hit.d,false);return;}
+  }
   try{
     var d=await api('/panel/api/today?matched='+(todayMatched?1:0)+'&type='+todayType+'&start='+(more?todayList.length:0));
     if(seq!==todaySeq)return;
-    todayList=more?todayList.concat(d.items):d.items;
-    var all=d.libraries.reduce(function(n,l){return n+l.count;},0);
-    var chips=[{type:0,name:'全部',count:all}].concat(d.libraries).map(function(l){
-      return '<button type="button" class="ghost sm'+(l.type===todayType?' on':'')+'" aria-pressed="'+(l.type===todayType)+'" onclick="todayType='+Number(l.type)+';loadToday()">'+esc(l.name)+' '+fmt(l.count)+'</button>';
-    }).join('');
-    var cards=todayList.map(function(it){
-      var t=new Date(it.addedAt),p=function(n){return String(n).padStart(2,'0');};
-      return '<figure class="poster" data-vod="'+Number(it.vodId)+'" role="button" tabindex="0" aria-label="查看 '+esc(it.name)+'"><div><span>'+esc(it.name)+'</span>'+(d.keySet?'<img loading="lazy" alt="" src="/panel/api/poster/'+Number(it.vodId)+'" onerror="this.remove()">':'')+'</div>'+
-        '<figcaption><b title="'+esc(it.name)+'">'+esc(it.name)+'</b><small>'+'<em style="font-style:normal">'+(it.year?esc(it.year)+' · ':'')+'</em>'+esc(it.remarks||'')+'<em style="font-style:normal"> · '+p(t.getHours())+':'+p(t.getMinutes())+'</em></small></figcaption></figure>';
-    }).join('');
-    var cls=d.total===1?' solo':(d.total===2?' few':'');
-    box.innerHTML=(d.keySet?'':'<p class="hint">还没有配置 TMDB API Key，到<a href="#tmdb">匹配</a>页填写后即可显示海报。</p>')+
-      '<div class="chips">'+chips+'</div>'+
-      (cards?'<div class="posters'+cls+'">'+cards+'</div>':'<div class="empty">'+(todayMatched?'今天还没有匹配到的影视':'今天还没有新入库的影视')+'</div>')+
-      (todayList.length<d.total?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadToday(true)">加载更多</button></div>':'');
-  }catch(e){if(seq===todaySeq)box.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
+    if(!more)todayCache[key]={at:Date.now(),d:d};
+    renderToday(d,more);
+  }catch(e){box.classList.remove('switching');if(seq===todaySeq)box.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
 }
 function detailHtml(d){
   var rows=[];
