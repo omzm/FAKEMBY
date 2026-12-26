@@ -225,7 +225,7 @@ async function handlePanel(req, res, path, method) {
       return send(res, 200, { ok: true, cleared: true });
     }
     try {
-      const match = await tmdbMatchVod(vod, { manualId: body.tmdbId, manualType: body.mediaType, force: true });
+      const match = await tmdbMatchVod(vod, { manualId: body.tmdbId, manualType: body.mediaType, season: body.season, force: true });
       if (!match) return send(res, 404, { ErrorMessage: '没有匹配到可靠的 TMDB 条目，可手动填写 ID' });
       return send(res, 200, { ok: true, match });
     } catch (e) {

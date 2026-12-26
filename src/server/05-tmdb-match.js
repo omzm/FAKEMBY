@@ -229,7 +229,7 @@ async function tmdbAutoMatch(vod) {
     title: clean(best.title || best.name || best.original_title || best.original_name),
     year: tmdbYearOf(type === 'movie' ? best.release_date : best.first_air_date), score: bestScore };
 }
-async function tmdbManualMatch(vod, id, mediaType) {
+async function tmdbManualMatch(vod, id, mediaType, seasonOverride) {
   const n = Number(String(id || '').replace(/[^0-9]/g, ''));
   if (!n) throw Object.assign(new Error('TMDB ID 必须是正整数'), { status: 400 });
   const preferred = mediaType === 'movie' || mediaType === 'tv' ? mediaType : tmdbSourceType(vod);
@@ -242,7 +242,16 @@ async function tmdbManualMatch(vod, id, mediaType) {
     } catch (e) { lastErr = e; if (e.status !== 404) throw e; }
   }
   if (!chosen) throw Object.assign(new Error('TMDB ID 不存在，或类型不匹配'), { status: 404 });
-  return { tmdbId: n, mediaType: chosen, season: chosen === 'tv' ? tmdbSourceSeason(vod) : 0,
+  let season = chosen === 'tv' ? tmdbSourceSeason(vod) : 0;
+  if (seasonOverride != null) {
+    /* 手动指定季号：标题里没有第X季、或标题的季号与实际不符时用。
+       顺带校验该季在条目里真实存在，防止再出现指到空壳条目/不存在的季。 */
+    season = Number(seasonOverride);
+    if (!Number.isInteger(season) || season < 0 || season > 100) throw Object.assign(new Error('季号须为 0-100 的整数'), { status: 400 });
+    if (chosen === 'tv' && !(details.seasons || []).some(s => Number(s.season_number) === season))
+      throw Object.assign(new Error('该 TMDB 条目没有第 ' + season + ' 季'), { status: 400 });
+  }
+  return { tmdbId: n, mediaType: chosen, season,
     title: clean(details.title || details.name || details.original_title || details.original_name),
     year: tmdbYearOf(chosen === 'movie' ? details.release_date : details.first_air_date), score: 1 };
 }
@@ -272,7 +281,7 @@ async function tmdbMatchVod(vod, opts = {}) {
   }
   const job = (async () => {
     const match = opts.manualId
-      ? await tmdbManualMatch(vod, opts.manualId, opts.manualType)
+      ? await tmdbManualMatch(vod, opts.manualId, opts.manualType, opts.season)
       : await tmdbAutoMatch(vod);
     if (!match) { if (!opts.manualId) tmdbMarkFailed(id, '未匹配到可靠的 TMDB 条目'); return null; }
     tmdbClearFailed(id);
