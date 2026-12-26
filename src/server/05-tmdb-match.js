@@ -152,7 +152,13 @@ async function tmdbSeasonYear(tvId, season) {
   try {
     const d = await tmdbGet('/tv/' + tvId + '/season/' + season, { language: 'zh-CN' });
     year = tmdbYearOf(d && d.air_date);
-  } catch (e) { if (e.status !== 404) throw e; }
+  } catch (e) {
+    if (e.status !== 404) throw e;
+    /* 404 = 该季在条目里不存在（空壳条目只有 1 季/1 集，却被指到第 N 季）。
+       返回 null 而不是 0，让调用方能区分“季不存在”与“季存在但无播出年”。 */
+    tmdbSeasonCache.set(key, null);
+    return null;
+  }
   if (tmdbSeasonCache.size > 500) tmdbSeasonCache.clear();
   tmdbSeasonCache.set(key, year);
   return year;
@@ -215,7 +221,13 @@ async function tmdbAutoMatch(vod) {
     let expectedYear = firstYear;
     if (type === 'tv') {
       if (item.number_of_seasons && season > Number(item.number_of_seasons)) continue;
-      if (season > 1) expectedYear = await tmdbSeasonYear(item.id, season);
+      if (season > 0) {
+        /* 季存在性检查：第 N 季（N>=1）在条目里不存在就直接跳过该候选，
+           不再像以前那样把 404 当成年份未知放行（空壳条目就是这么赢的）。
+           季号为 0（标题里没写季）时不查，沿用首播年兜底。 */
+        expectedYear = await tmdbSeasonYear(item.id, season);
+        if (expectedYear === null) continue;
+      }
       if (expectedYear && year && Math.abs(year - expectedYear) > 1) continue;
       if (!expectedYear && firstYear && year && year < firstYear - 1) continue;
     } else if (firstYear && year && Math.abs(year - firstYear) > 1) continue;
