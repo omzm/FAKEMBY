@@ -809,15 +809,31 @@ async function tmdbSeasonYear(tvId, season) {
   tmdbSeasonCache.set(key, year);
   return year;
 }
-async function tmdbSearchCandidates(vod, type) {
-  const queries = [];
+function tmdbSeriesTitle(value) {
+  /* 连续剧“剧名第X季：副标题”：副标题会污染搜索词，TMDB 搜不到。
+     只取第X季/期之前的剧名作为兜底查询（仅 TV；电影的“第X部”不适用）。 */
+  const m = /^(.*?)\s*第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季期]/.exec(String(value || ''));
+  if (!m) return '';
+  return tmdbNormTitle(tmdbStripQuality(m[1]));
+}
+function tmdbSearchQueries(vod, type) {
+  const out = [];
+  const push = (q, base) => { if (q && !out.some(x => x.q === q)) out.push({ q, base }); };
   const base = tmdbBaseTitle(vod.vod_name);
-  if (base) queries.push(base);
+  if (base) push(base, base);
   const full = clean(vod.vod_name);
-  if (full && full !== base) queries.push(full);
+  if (full && full !== base) push(full, base);
+  if (type === 'tv') {
+    const series = tmdbSeriesTitle(vod.vod_name);
+    if (series && series !== base) push(series, series);
+  }
+  return out;
+}
+async function tmdbSearchCandidates(vod, type) {
+  const queries = tmdbSearchQueries(vod, type);
   const endpoint = type === 'movie' ? '/search/movie' : '/search/tv';
   const out = new Map();
-  for (const query of queries) {
+  for (const { q: query, base } of queries) {
     const cacheKey = type + '|' + query;
     let data;
     if (tmdbSearchCache.has(cacheKey)) data = tmdbSearchCache.get(cacheKey);
@@ -830,7 +846,7 @@ async function tmdbSearchCandidates(vod, type) {
     for (const item of (data.results || [])) {
       const names = [item.title, item.name, item.original_title, item.original_name].filter(Boolean);
       let score = 0;
-      for (const n of names) score = Math.max(score, tmdbTitleScore(base || full, tmdbBaseTitle(n)));
+      for (const n of names) score = Math.max(score, tmdbTitleScore(base, tmdbBaseTitle(n)));
       if (score < 0.72) continue;
       const old = out.get(item.id);
       if (!old || score > old.score) out.set(item.id, { item, score });
