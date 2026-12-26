@@ -1178,7 +1178,7 @@ function recordTodaySync(total) {
 }
 function upsertPage(list, firstSeenMode, scanLibType) {
   // firstSeenMode: 'source' (full sync: first_seen = vod_time_add) | 'now' (incremental new items)
-  const stats = { added: 0, updated: 0, unchanged: 0 };
+  const stats = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
   const sel = db.prepare('SELECT vod_time, json, play_hash FROM items WHERE vod_id=?');
   const ins = db.prepare(`INSERT INTO items(vod_id,type_id,type_id_1,name,sub,year,vod_time,vod_time_add,first_seen_at,json,score,play_hash)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -1189,6 +1189,9 @@ function upsertPage(list, firstSeenMode, scanLibType) {
   try {
     for (const v of list) {
       const id = Number(v.vod_id); if (!id) continue;
+      /* 2026-12-26 用户决定屏蔽粤语：同步时跳过 vod_lang 含粤语的条目，不入库；
+         存量已从库里清掉，跳过可保证下次同步不再加回来。 */
+      if (String(v.vod_lang || '').includes('粤语')) { stats.skipped++; continue; }
       const parent = parentTypeOf(v);
       const year = Number(String(v.vod_year || '').slice(0, 4)) || null;
       const score = Number(v.vod_score) || null;
@@ -1215,7 +1218,7 @@ function upsertPage(list, firstSeenMode, scanLibType) {
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return stats;
 }
-const addStats = (a, b) => { a.added += b.added; a.updated += b.updated; a.unchanged += b.unchanged; a.pages = (a.pages || 0) + (b.pages || 0); return a; };
+const addStats = (a, b) => { a.added += b.added; a.updated += b.updated; a.unchanged += b.unchanged; a.skipped = (a.skipped || 0) + (b.skipped || 0); a.pages = (a.pages || 0) + (b.pages || 0); return a; };
 
 function deleteMissingForLib(libType) {
   /* 扫描期间刚更新的条目会跳到第 1 页（已扫过的位置）而没被 seen，
@@ -1377,7 +1380,7 @@ async function runSync(reason) {
     metaSet('last_sync_stats', JSON.stringify(total));
     recordTodaySync(total);
     syncState.lastStats = total; syncState.lastFinishedAt = new Date().toISOString();
-    console.log(`[sync] ${reason} done: pages=${total.pages} added=${total.added} updated=${total.updated} ${total.durationSec}s`);
+    console.log(`[sync] ${reason} done: pages=${total.pages} added=${total.added} updated=${total.updated} skipped=${total.skipped || 0} ${total.durationSec}s`);
   } catch (e) {
     console.error('[sync] failed:', e && e.stack ? e.stack : e.message, '(checkpoints kept; will resume next round)');
     total.error = e.message; syncState.lastStats = total;
