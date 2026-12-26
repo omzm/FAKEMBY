@@ -123,3 +123,11 @@ input{height:42px;border-radius:10px}input:focus{outline:0;border-color:var(--ac
 .posters{grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 10px}.poster>div{border-radius:10px}.poster b{font-size:13px}.poster small{font-size:11px}
 .poster small em{display:none}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+/* 今日入库：条目少时放大展示，避免大面积留白 */
+.posters.solo{display:block;max-width:560px}
+.posters.solo .poster{display:flex;gap:14px;align-items:flex-start}
+.posters.solo .poster>div{flex:0 0 148px}
+.posters.solo .poster figcaption{margin-top:6px;min-width:0}
+.posters.solo .poster b{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:15px;line-height:1.4}
+.posters.solo .poster small{white-space:normal;font-size:12px;line-height:1.5}
+@media(max-width:700px){.posters.few{grid-template-columns:repeat(2,minmax(0,1fr))}}

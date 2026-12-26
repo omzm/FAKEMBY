@@ -364,9 +364,10 @@ async function loadToday(more){
       return '<figure class="poster" data-vod="'+Number(it.vodId)+'" role="button" tabindex="0" aria-label="查看 '+esc(it.name)+'"><div><span>'+esc(it.name)+'</span>'+(d.keySet?'<img loading="lazy" alt="" src="/panel/api/poster/'+Number(it.vodId)+'" onerror="this.remove()">':'')+'</div>'+
         '<figcaption><b title="'+esc(it.name)+'">'+esc(it.name)+'</b><small>'+'<em style="font-style:normal">'+(it.year?esc(it.year)+' · ':'')+'</em>'+esc(it.remarks||'')+'<em style="font-style:normal"> · '+p(t.getHours())+':'+p(t.getMinutes())+'</em></small></figcaption></figure>';
     }).join('');
+    var cls=d.total===1?' solo':(d.total===2?' few':'');
     box.innerHTML=(d.keySet?'':'<p class="hint">还没有配置 TMDB API Key，到<a href="#tmdb">匹配</a>页填写后即可显示海报。</p>')+
       '<div class="chips">'+chips+'</div>'+
-      (cards?'<div class="posters">'+cards+'</div>':'<div class="empty">'+(todayMatched?'今天还没有匹配到的影视':'今天还没有新入库的影视')+'</div>')+
+      (cards?'<div class="posters'+cls+'">'+cards+'</div>':'<div class="empty">'+(todayMatched?'今天还没有匹配到的影视':'今天还没有新入库的影视')+'</div>')+
       (todayList.length<d.total?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadToday(true)">加载更多</button></div>':'');
   }catch(e){if(seq===todaySeq)box.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
 }
