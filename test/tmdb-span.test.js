@@ -23,7 +23,7 @@ function extractFn(src, name) {
 }
 function loadSpan() {
   const matchSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server', '05-tmdb-match.js'), 'utf8');
-  const fns = ['tmdbYearOf', 'tmdbSeriesSpan'].map(n => extractFn(matchSrc, n));
+  const fns = ['tmdbYearOf', 'tmdbSeriesDetails', 'tmdbSeriesSpan'].map(n => extractFn(matchSrc, n));
   const calls = [];
   const ctx = {
     tmdbSeriesCache: new Map(),

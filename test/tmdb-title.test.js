@@ -19,16 +19,34 @@ function extractFn(src, name) {
   }
   throw new Error('花括号不匹配：' + name);
 }
+function extractConst(src, name) {
+  const m = new RegExp('const ' + name + ' = ').exec(src);
+  assert.ok(m, '找不到常量 ' + name);
+  let i = m.index + m[0].length, depth = 0, inStr = null;
+  for (let j = i; j < src.length; j++) {
+    const c = src[j];
+    if (inStr) { if (c === inStr && src[j - 1] !== '\\') inStr = null; continue; }
+    if (c === "'" || c === '"' || c === '`') { inStr = c; continue; }
+    if (c === '[' || c === '{' || c === '(') depth++;
+    else if (c === ']' || c === '}' || c === ')') depth--;
+    else if (c === ';' && depth === 0) return src.slice(m.index, j + 1);
+  }
+  throw new Error('常量未终结：' + name);
+}
 function loadPure() {
   const matchSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server', '05-tmdb-match.js'), 'utf8');
   const sourceSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server', '04-source.js'), 'utf8');
   const cleanLine = sourceSrc.match(/^const clean = v => .*;$/m);
   assert.ok(cleanLine, '找不到 clean');
-  const fns = ['tmdbNormTitle', 'tmdbStripQuality', 'tmdbBaseTitle', 'tmdbSeasonOf', 'tmdbSeriesTitle', 'tmdbSearchQueries']
+  const fns = ['tmdbNormTitle', 'tmdbStripQuality', 'tmdbBaseTitle', 'tmdbSeasonNum', 'tmdbSeasonOf',
+    'tmdbSeriesTitle', 'tmdbStripTrailingYear', 'tmdbSearchQueries']
     .map(n => extractFn(matchSrc, n));
+  const consts = ['TMDB_TRAD_SIMP_PAIRS', 'TMDB_CN_DIGITS', 'TMDB_BARE_SEASON_MAX', 'TMDB_TITLE_ALIASES']
+    .map(n => extractConst(matchSrc, n));
   const ctx = {};
   vm.createContext(ctx);
-  vm.runInContext(cleanLine[0] + '\n' + fns.join('\n'), ctx);
+  vm.runInContext(cleanLine[0] + '\n' + consts.join('\n')
+    + '\nconst tmdbTradToSimp = new Map(TMDB_TRAD_SIMP_PAIRS.map(p => [p[0], p[1]]));\n' + fns.join('\n'), ctx);
   return ctx;
 }
 const t = loadPure();
@@ -53,6 +71,9 @@ test('电影的“第X部”不加剧名兜底查询', () => {
   assert.ok(!qs.includes('变形金刚'), '电影不应切掉部数：' + JSON.stringify(qs));
 });
 
-test('“19之”这种无“第”标记的标题不产生兜底查询', () => {
-  assert.strictEqual(t.tmdbSeriesTitle('超级飞侠19之星核危机上'), '');
+test('“19之”这种无“第”标记的标题现在产生剧名兜底查询（1.0.10 改：N之归一化）', () => {
+  assert.strictEqual(t.tmdbSeriesTitle('超级飞侠19之星核危机上'), '超级飞侠');
+  assert.strictEqual(t.tmdbSeasonOf('超级飞侠19之星核危机上'), 19);
+  const qs = qlist({ vod_name: '超级飞侠19之星核危机上' }, 'tv');
+  assert.ok(qs.includes('超级飞侠'), '应有剧名兜底查询：' + JSON.stringify(qs));
 });

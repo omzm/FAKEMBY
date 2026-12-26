@@ -225,11 +225,24 @@ async function handlePanel(req, res, path, method) {
       return send(res, 200, { ok: true, cleared: true });
     }
     try {
+      const existing = tmdbMap.get(vodId);
+      const isPureRematch = !body.tmdbId && !body.clear;
+      if (isPureRematch && existing && existing.source === 'manual') {
+        /* 纯“重新匹配”不静默覆盖人工指定：自动匹配只有和人工指定同一条目时才更新，
+           否则保留人工指定（自动匹配曾把海贼王真人版第二季错指到 316804 特别节目）。
+           先走不落库的 tmdbAutoMatch 比对，一致才落库。 */
+        const auto = await tmdbAutoMatch(vod);
+        if (auto && Number(auto.tmdbId) === Number(existing.tmdbId) && auto.mediaType === existing.mediaType) {
+          const saved = await tmdbMatchVod(vod, { force: true });
+          return send(res, 200, { ok: true, match: saved });
+        }
+        return send(res, 200, { ok: true, match: existing, keptManual: true });
+      }
       const match = await tmdbMatchVod(vod, { manualId: body.tmdbId, manualType: body.mediaType, season: body.season, force: true });
       if (!match) return send(res, 404, { ErrorMessage: '没有匹配到可靠的 TMDB 条目，可手动填写 ID' });
       return send(res, 200, { ok: true, match });
     } catch (e) {
-      if (!body.tmdbId) tmdbMarkFailed(vodId, e.message);
+      /* 异常（限流/网络）不写进失败表：失败表只记“确实没匹配上”，错误本身已返回给面板 */
       return send(res, e.status || 502, { ErrorMessage: e.message });
     }
   }

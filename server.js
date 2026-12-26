@@ -659,6 +659,14 @@ const tmdbSleep = ms => new Promise(r => setTimeout(r, ms));
 const tmdbSearchCache = new Map();
 const tmdbSeasonCache = new Map();
 const tmdbSeriesCache = new Map();
+/* 匹配阈值与打分常量（原散落在各处的魔法数字，见 1.0.10 审查） */
+const TMDB_SCORE_THRESHOLD = 0.72; // 标题分阈值：低于此的候选直接滤掉
+const TMDB_SCORE_EDGE_LOW = 0.65;  // 二段阈值下限：[0.65, 0.72) 的候选仅在唯一可用时放行
+const TMDB_SUBSTRING_BASE = 0.6;   // 子串分支基础分
+const TMDB_SUBSTRING_LEN = 0.35;   // 子串分支长度比权重
+const TMDB_SEASON_MAX = 100;       // 季号上限（手动指定仍校验 0-100）
+const TMDB_BARE_SEASON_MAX = 30;   // 末尾裸数字认作季号的上限（再大就是年份或编号，如 X战警97）
+const TMDB_CROSS_TYPE_MARGIN = 0.1; // 跨类型兜底：另一端要比分高出这么多才抢走（同名系列 0.862 抢不走正确的电影 0.8）
 
 function tmdbKeyOf(k) {
   const key = String(k == null ? TMDB_KEY : k).trim().replace(/^Bearer\s+/i, '').trim();
@@ -688,7 +696,8 @@ async function tmdbGet(path, params = {}, key = TMDB_KEY, attempt = 0) {
     let detail = '';
     try { const d = await res.json(); detail = d.status_message || d.message || ''; } catch {}
     const err = new Error('TMDB HTTP ' + res.status + (detail ? '：' + detail : ''));
-    err.status = res.status === 401 ? 401 : (res.status === 404 ? 404 : 502);
+    /* 429 单独保留状态：以前最后一次尝试后也被抹成 502，限流会被当成普通错误记进失败表 */
+    err.status = res.status === 401 ? 401 : (res.status === 404 ? 404 : (res.status === 429 ? 429 : 502));
     throw err;
   }
   return await res.json();
@@ -759,37 +768,92 @@ function tmdbStatus() {
       lastRunAt: tmdbInc.lastRunAt, error: tmdbInc.error },
   };
 }
+/* 繁体 → 简体对照（标题打分前归一化；只覆盖常见异体字，如 櫻/樱）。
+   每项恰好两个字：[繁体, 简体]。 */
+const TMDB_TRAD_SIMP_PAIRS = ['櫻樱','龍龙','龜龟','樂乐','學学','寶宝','靈灵','體体','頭头','髮发','發发','兒儿','書书','畫画','話话','說说','讀读','寫写','點点','麵面','團团','員员','圓圆','願愿','還还','過过','邊边','達达','運运','遠远','選选','關关','開开','間间','問问','雲云','電电','視视','聽听','車车','馬马','魚鱼','鳥鸟','麥麦','黃黄','紅红','綠绿','藍蓝','顏颜','鬱郁','鑑鉴','歲岁','親亲','歡欢','難难','價价','錢钱','鐵铁','銀银','銅铜','鋼钢','錄录','錶表','鐘钟','鏡镜','長长','門门','閒闲','陽阳','陰阴','霧雾','雞鸡','豬猪','貓猫','讓让','認认','識识','實实','對对','萬万','國国','圖图','乾干','後后','裡里','麼么'];
+const tmdbTradToSimp = new Map(TMDB_TRAD_SIMP_PAIRS.map(p => [p[0], p[1]]));
 function tmdbNormTitle(value) {
-  return String(value == null ? '' : value).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '');
+  return String(value == null ? '' : value).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '')
+    .split('').map(ch => tmdbTradToSimp.get(ch) || ch).join('');
 }
 function tmdbStripQuality(value) {
   return String(value == null ? '' : value)
     .replace(/普通话版?|国语版?|粤语版?|日语版?|英语版?|中配版?|原声版?|台配版?|港配版?/g, '')
     .replace(/未删减版?|修复版?|重映版?|完整版|导演剪辑版|加更版|会员版|抢先版|高清版?|超清版?|蓝光版?|tc版?/gi, '')
+    .replace(/剧场版\d*|\bova\b/gi, '')
     .replace(/\b(?:hd|bluray|blu-ray|web-?dl|hdtv|4k|2160p|1080p|720p)\b/gi, '');
 }
 function tmdbBaseTitle(value) {
-  return tmdbNormTitle(tmdbStripQuality(value).replace(/第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季部篇期]/g, ''));
+  /* 剥季/部/篇/期/章标记与续篇/前篇/后篇；“第一部分”不剥（(?!分) 守住“分”字，
+     否则“亨利六世：第一部分”会被切成“亨利六世分”） */
+  return tmdbNormTitle(tmdbStripQuality(value)
+    .replace(/第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季部篇期章](?!分)/g, '')
+    .replace(/(续篇|前篇|后篇)\s*$/, ''));
+}
+const TMDB_CN_DIGITS = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+function tmdbSeasonNum(s) {
+  if (/^\d+$/.test(s)) { const n = Number(s); return n >= 0 ? n : 1; }
+  if (s === '十') return 10;
+  if (s.length === 1) return TMDB_CN_DIGITS[s] || 1;
+  if (s[0] === '十') return 10 + (TMDB_CN_DIGITS[s[1]] || 0);
+  if (s[1] === '十') return (TMDB_CN_DIGITS[s[0]] || 0) * 10 + (TMDB_CN_DIGITS[s[2]] || 0);
+  return 1;
 }
 function tmdbSeasonOf(value) {
-  const m = /第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部期]/.exec(String(value || ''));
-  if (!m) return 1;
-  if (/^\d+$/.test(m[1])) { const n = Number(m[1]); return n > 0 && n <= 100 ? n : 1; }
-  const digits = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
-  if (m[1] === '十') return 10;
-  if (m[1].length === 1) return digits[m[1]] || 1;
-  if (m[1][0] === '十') return 10 + (digits[m[1][1]] || 0);
-  if (m[1][1] === '十') return (digits[m[1][0]] || 0) * 10 + (digits[m[1][2]] || 0);
+  const v = String(value || '');
+  /* 1) 第X季/部/篇/期/章（base/series 三处用同一套标记集，不再各自为政） */
+  let m = /第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部篇期章]/.exec(v);
+  if (m) return tmdbSeasonNum(m[1]);
+  /* 2) N之（如“19之”“二之”） */
+  m = /([0-9]+|[一二三四五六七八九十]+)\s*之/.exec(v);
+  if (m) return tmdbSeasonNum(m[1]);
+  /* 3) 续篇/后篇 = 第 2 部，前篇 = 第 1 部（如“警视厅麻药取缔课 续篇”是第 2 季） */
+  m = /(续篇|后篇|前篇)\s*$/.exec(v);
+  if (m) return m[1] === '前篇' ? 1 : 2;
+  /* 4) 末尾裸数字（如“奇芯宝藏2”“秋之回忆2”）；四位年份与纯数字标题不算季，
+     超过 30 的也不算（再大就是编号，如 X战警97）。无标记默认 1。 */
+  const tail = tmdbStripQuality(v).trim();
+  m = /(\D.*?)(\d+)\s*(?:ova)?\s*$/i.exec(tail);
+  if (m) { const n = Number(m[2]); if (n >= 1 && n <= TMDB_BARE_SEASON_MAX) return n; }
   return 1;
+}
+function tmdbTitleSeason(value) {
+  /* 候选标题自带的季号（如“中国新声代 第六季”→6），无标记返回 null（不用源站季号）。 */
+  const m = /第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部篇期章]/.exec(String(value || ''));
+  if (!m) return null;
+  return tmdbSeasonNum(m[1]);
+}
+
+/* 源站标题是否带显式季标记（第X季/部/篇/期/章、N之、续篇/前篇/后篇）。
+   用于边缘候选的“部号对季号”：玉响四部都是 2015 年，年份分不出，
+   只有第一部 342126 的“第一部”对得上源站“玉响完结篇第一部”的“第一部”。 */
+function tmdbHasSeasonMarker(value) {
+  const v = clean(value || '');
+  return /第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季部篇期章]/.test(v)
+    || /([0-9]+|[一二三四五六七八九十]+)\s*之/.test(v)
+    || /(续篇|后篇|前篇)\s*$/.test(v);
 }
 function tmdbTitleScore(a, b) {
   if (!a || !b) return 0;
   if (a === b) return 1;
-  if (a.includes(b) || b.includes(a)) return 0.6 + 0.35 * Math.min(a.length, b.length) / Math.max(a.length, b.length);
-  const grams = text => { const out = new Set(); for (let i = 0; i < text.length - 1; i++) out.add(text.slice(i, i + 2)); if (text.length === 1) out.add(text); return out; };
-  const ga = grams(a), gb = grams(b); let shared = 0;
-  for (const g of ga) if (gb.has(g)) shared++;
-  return ga.size && gb.size ? shared / (ga.size + gb.size - shared) : 0;
+  let s = 0;
+  if (a.includes(b) || b.includes(a)) {
+    const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+    /* 子串分支：短名被长名包含时给高分。长度比打折已删——它误伤了合法的短名匹配
+       （如“宝可梦”之于“精灵宝可梦超级愿望”从 0.717 掉到 0.467），而它要防的错配
+       （海贼王特别节目）已由下面的特别节目惩罚 + 别名表 + 空壳拦截兜住。 */
+    s = TMDB_SUBSTRING_BASE + TMDB_SUBSTRING_LEN * ratio;
+  } else {
+    const grams = text => { const out = new Set(); for (let i = 0; i < text.length - 1; i++) out.add(text.slice(i, i + 2)); if (text.length === 1) out.add(text); return out; };
+    const ga = grams(a), gb = grams(b); let shared = 0;
+    for (const g of ga) if (gb.has(g)) shared++;
+    s = ga.size && gb.size ? shared / (ga.size + gb.size - shared) : 0;
+  }
+  /* 一方是“特别节目/特别篇/花絮/番外/特典”而另一方不是：特别节目不是正片季，得分打折
+     （如“海贼王(真人版)第二季特别节目”不该赢过正片季）。 */
+  const special = /特别节目|特别篇|花絮|番外|特典/;
+  if (special.test(a) !== special.test(b)) s -= 0.3;
+  return Math.max(0, s);
 }
 function tmdbYearOf(value) { return Number(String(value || '').slice(0, 4)) || 0; }
 function tmdbSourceYear(vod) {
@@ -809,6 +873,7 @@ async function tmdbSeasonYear(tvId, season) {
     if (e.status !== 404) throw e;
     /* 404 = 该季在条目里不存在（空壳条目只有 1 季/1 集，却被指到第 N 季）。
        返回 null 而不是 0，让调用方能区分“季不存在”与“季存在但无播出年”。 */
+    if (tmdbSeasonCache.size > 500) tmdbSeasonCache.clear();
     tmdbSeasonCache.set(key, null);
     return null;
   }
@@ -816,31 +881,69 @@ async function tmdbSeasonYear(tvId, season) {
   tmdbSeasonCache.set(key, year);
   return year;
 }
+async function tmdbSeriesDetails(tvId) {
+  /* /tv/{id} 详情（带各季列表），供跨度兜底与空壳判断共用，缓存 200 条；不存在返回 null。 */
+  const key = String(tvId);
+  if (tmdbSeriesCache.has(key)) return tmdbSeriesCache.get(key);
+  let d = null;
+  try { d = await tmdbGet('/tv/' + tvId, { language: 'zh-CN' }); } catch (e) { if (e.status !== 404) throw e; }
+  if (tmdbSeriesCache.size > 200) tmdbSeriesCache.clear();
+  tmdbSeriesCache.set(key, d);
+  return d;
+}
 async function tmdbSeriesSpan(tvId) {
   /* 整部剧的播出跨度 {min, max}（年）：取各季（不含第 0 季特别篇）播出年与首播年
      的最小/最大值。季年份对不上或没填时用它兜底；没有任何年份信息时返回 null。 */
-  const key = String(tvId);
-  if (tmdbSeriesCache.has(key)) return tmdbSeriesCache.get(key);
-  let span = null;
-  try {
-    const d = await tmdbGet('/tv/' + tvId, { language: 'zh-CN' });
-    const years = (d.seasons || [])
-      .filter(s => Number(s.season_number) !== 0)
-      .map(s => tmdbYearOf(s.air_date)).filter(y => y > 0);
-    const first = tmdbYearOf(d.first_air_date);
-    if (first > 0) years.push(first);
-    if (years.length) span = { min: Math.min(...years), max: Math.max(...years) };
-  } catch (e) { if (e.status !== 404) throw e; }
-  if (tmdbSeriesCache.size > 200) tmdbSeriesCache.clear();
-  tmdbSeriesCache.set(key, span);
-  return span;
+  const d = await tmdbSeriesDetails(tvId);
+  if (!d) return null;
+  const years = (d.seasons || [])
+    .filter(s => Number(s.season_number) !== 0)
+    .map(s => tmdbYearOf(s.air_date)).filter(y => y > 0);
+  const first = tmdbYearOf(d.first_air_date);
+  if (first > 0) years.push(first);
+  return years.length ? { min: Math.min(...years), max: Math.max(...years) } : null;
+}
+function tmdbIsStubDetails(d) {
+  /* 空壳条目：只有 1 季、1 集、且没有任何播出年（如 232317 暴风恐龙战队第一季）。
+     真条目几乎都有首播年；这种条目赢过匹配全靠“年份 0 → 检查跳过”。 */
+  if (!d) return false;
+  const seasons = (d.seasons || []).filter(s => Number(s.season_number) !== 0);
+  if (seasons.length !== 1) return false;
+  if (Number(seasons[0].episode_count) !== 1) return false;
+  if (tmdbYearOf(d.first_air_date) > 0) return false;
+  if (tmdbYearOf(seasons[0].air_date) > 0) return false;
+  return true;
 }
 function tmdbSeriesTitle(value) {
-  /* 连续剧“剧名第X季：副标题”：副标题会污染搜索词，TMDB 搜不到。
-     只取第X季/期之前的剧名作为兜底查询（仅 TV；电影的“第X部”不适用）。 */
-  const m = /^(.*?)\s*第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季期]/.exec(String(value || ''));
-  if (!m) return '';
-  return tmdbNormTitle(tmdbStripQuality(m[1]));
+  const v = String(value || '');
+  /* 连续剧“剧名第X季/部/篇/期/章：副标题”：副标题会污染搜索词，TMDB 搜不到。
+     只取标记之前的剧名作为兜底查询（仅 TV；电影的“第X部”不适用）。 */
+  let m = /^(.*?)\s*第\s*(?:[0-9]+|[一二三四五六七八九十]+)\s*[季期部篇章]/.exec(v);
+  if (m) { const s = tmdbNormTitle(tmdbStripQuality(m[1])); if (s) return s; }
+  /* “X之Y”形：取之之前的剧名，并剥掉其尾部数字（如“超级飞侠19之…”→“超级飞侠”，
+     “超级飞侠之奇芯宝藏2”→“超级飞侠”）。 */
+  m = /^(.*?)之/.exec(v);
+  if (m) {
+    const s = tmdbNormTitle(tmdbStripQuality(m[1]).replace(/\s*\d+\s*$/, ''));
+    if (s) return s;
+  }
+  return '';
+}
+/* 已知译名鸿沟别名表：源站标题与 TMDB 中文名完全不同时搭桥（只覆盖已核实的几组）。
+   顺序重要：先判“真人版”再判通用（海贼王真人版 → ONE PIECE，普通海贼王 → 航海王）。
+   反向也列一条：源站写“航海王”而 TMDB 电影写“海贼王”（如红发歌姬 900667）。 */
+const TMDB_TITLE_ALIASES = [
+  { test: t => t.includes('海贼王') && t.includes('真人版'), alt: 'ONE PIECE' },
+  { test: t => t.includes('海贼王'), alt: '航海王' },
+  { test: t => t.includes('航海王'), alt: '海贼王' },
+  { test: t => t.includes('恐龙战队'), alt: '超凡战队' },
+  { test: t => t.includes('恐龙战队'), alt: 'Power Rangers' },
+];
+function tmdbStripTrailingYear(value) {
+  /* 剥掉标题尾部粘着的年份（如“惩戒2025”→“惩戒”）；没剥掉或剥完为空返回 ''。 */
+  const raw = clean(value || '');
+  const s = raw.replace(/\s*(?:19|20)\d{2}\s*$/, '');
+  return s && s !== raw ? s : '';
 }
 function tmdbSearchQueries(vod, type) {
   const out = [];
@@ -849,9 +952,34 @@ function tmdbSearchQueries(vod, type) {
   if (base) push(base, base);
   const full = clean(vod.vod_name);
   if (full && full !== base) push(full, base);
+  /* 尾部年份剥离（原查询保留在前：1994 是“艺术学院1994”片名本身，剥离不能替代原查询） */
+  const stripped = tmdbStripTrailingYear(vod.vod_name);
+  if (stripped) { const sb = tmdbBaseTitle(stripped); if (sb && sb !== base) push(sb, sb); }
   if (type === 'tv') {
     const series = tmdbSeriesTitle(vod.vod_name);
     if (series && series !== base) push(series, series);
+  }
+  /* 别名桥（译名鸿沟）：查询用原文（带空格，如 ONE PIECE），打分才用归一化——
+     归一化会把空格去掉，TMDB 搜“onepiece”搜不到“ONE PIECE”。 */
+  for (const a of TMDB_TITLE_ALIASES) {
+    if (a.test(vod.vod_name)) { const ab = tmdbNormTitle(a.alt); if (ab) push(clean(a.alt), ab); }
+  }
+  /* sub 桥：源站 sub 字段常带真英文名（如 Super Wings），中文搜不到时用它。
+     sub 常是多段并列（用“ / ”分隔），每段各是一路查询；查询用原文，打分才归一化。 */
+  const sub = clean(vod.vod_sub || '');
+  if (sub) {
+    for (const part of sub.split(/\s*\/\s*/)) {
+      const p = clean(part);
+      if (!p) continue;
+      const pb = tmdbNormTitle(p);
+      if (pb && pb !== base) push(p, pb);
+    }
+  }
+  /* “X之Y2”形：去掉尾部数字后整段也是一个查询（如“超级飞侠之奇芯宝藏2”→“超级飞侠之奇芯宝藏”，
+     正确条目 334896 是独立的分系列条目，不是主系列的第 2 季）。 */
+  if (clean(vod.vod_name).includes('之')) {
+    const zp = clean(vod.vod_name).replace(/\s*\d+\s*(?:ova)?\s*$/, '');
+    if (zp && zp !== clean(vod.vod_name)) { const zb = tmdbBaseTitle(zp); if (zb && zb !== base) push(zp, zb); }
   }
   return out;
 }
@@ -859,7 +987,17 @@ async function tmdbSearchCandidates(vod, type) {
   const queries = tmdbSearchQueries(vod, type);
   const endpoint = type === 'movie' ? '/search/movie' : '/search/tv';
   const out = new Map();
-  for (const { q: query, base } of queries) {
+  const collect = (data, base) => {
+    for (const item of (data.results || [])) {
+      const names = [item.title, item.name, item.original_title, item.original_name].filter(Boolean);
+      let score = 0;
+      for (const n of names) score = Math.max(score, tmdbTitleScore(base, tmdbBaseTitle(n)));
+      if (score < TMDB_SCORE_EDGE_LOW) continue;
+      const old = out.get(item.id);
+      if (!old || score > old.score) out.set(item.id, { item, score, edge: score < TMDB_SCORE_THRESHOLD });
+    }
+  };
+  const runQuery = async (query, base, first) => {
     const cacheKey = type + '|' + query;
     let data;
     if (tmdbSearchCache.has(cacheKey)) data = tmdbSearchCache.get(cacheKey);
@@ -869,60 +1007,158 @@ async function tmdbSearchCandidates(vod, type) {
       if (tmdbSearchCache.size > 300) tmdbSearchCache.clear();
       tmdbSearchCache.set(cacheKey, data);
     }
-    for (const item of (data.results || [])) {
-      const names = [item.title, item.name, item.original_title, item.original_name].filter(Boolean);
-      let score = 0;
-      for (const n of names) score = Math.max(score, tmdbTitleScore(base, tmdbBaseTitle(n)));
-      if (score < 0.72) continue;
-      const old = out.get(item.id);
-      if (!old || score > old.score) out.set(item.id, { item, score });
+    collect(data, base);
+    /* 首路查询结果满 20 且总数更多时翻第 2 页（正确条目可能在第 2 页，
+       如“追击”362997 在第 2 页第 18 位）。 */
+    if (first && data.total_results > 20 && (data.results || []).length >= 20) {
+      const data2 = await tmdbGet(endpoint, { query, language: 'zh-CN', include_adult: 'false', page: 2 });
+      collect(data2, base);
     }
-    if (out.size >= 8) break;
+  };
+  /* 跑完所有查询后再截断：以前首路满 8 即 break，会跳过后面的兜底查询。 */
+  for (let i = 0; i < queries.length; i++) await runQuery(queries[i].q, queries[i].base, i === 0);
+  /* 全标题 0 结果时按冒号/间隔号截断重试（如“书虫侦探：命运之冠”→“书虫侦探”） */
+  if (out.size === 0) {
+    const short = clean(vod.vod_name).split(/[:：·・]/)[0].trim();
+    if (short && short.length >= 2 && tmdbNormTitle(short) !== tmdbBaseTitle(vod.vod_name)) {
+      await runQuery(short, tmdbBaseTitle(short), false);
+    }
   }
-  return [...out.values()].sort((a, b) => b.score - a.score ||
-    (Number(b.item.popularity || 0) - Number(a.item.popularity || 0))).slice(0, 8);
+  /* 完结篇/最终章是分部标记：去掉它再试（如“玉响完结篇”→“玉响”才能找到 342126） */
+  if (out.size === 0) {
+    const series = tmdbSeriesTitle(vod.vod_name);
+    const s2 = series.replace(/(完结篇|最终章|最终话)\s*$/, '');
+    if (s2 && s2 !== series && s2.length >= 2) await runQuery(s2, tmdbBaseTitle(s2), false);
+  }
+  /* 尾部“在+地点”是副标题的一部分：去掉它再试（如“犯罪现场清理员在意大利”→“犯罪现场清理员”） */
+  if (out.size === 0) {
+    const s3 = clean(vod.vod_name).replace(/在[^：·]{2,6}\s*$/, '');
+    if (s3 && s3 !== clean(vod.vod_name) && s3.length >= 2) await runQuery(s3, tmdbBaseTitle(s3), false);
+  }
+  /* 候选按分、年份、热度排，取前 12：同名候选太多时（如“复仇者”十几个 1.0 分），
+     年份对得上的（如 1996 年版 1123062）不能因为热度低被截掉。 */
+  const year = tmdbSourceYear(vod);
+  const candYear = item => tmdbYearOf(item.release_date || item.first_air_date);
+  const candDiff = item => { const y = candYear(item); return (year && y) ? Math.abs(year - y) : 999; };
+  return [...out.values()].sort((a, b) => b.score - a.score || candDiff(a.item) - candDiff(b.item) ||
+    (Number(b.item.popularity || 0) - Number(a.item.popularity || 0))).slice(0, 12);
 }
 async function tmdbAutoMatch(vod) {
   const type = tmdbSourceType(vod);
-  const season = type === 'tv' ? tmdbSourceSeason(vod) : 0;
+  const result = await tmdbAutoMatchType(vod, type);
+  if (result && result.score >= 1) return result;
+  /* 跨类型兜底：一端无匹配、或匹配分不是满分时试另一端；另一端要比分高出 0.1 才抢走
+     （同名系列靠小分差不能抢走正确的电影，如海贼王女 0.862 抢不走红发歌姬 0.8）。 */
+  const other = type === 'movie' ? 'tv' : 'movie';
+  const alt = await tmdbAutoMatchType(vod, other);
+  if (!alt) return result;
+  if (!result) return alt;
+  /* 另一端要比分高出一个档次才抢走：同名系列（如海贼王女 0.862）不能靠小分差抢走正确的电影（红发歌姬 0.8） */
+  return alt.score > result.score + TMDB_CROSS_TYPE_MARGIN ? alt : result;
+}
+async function tmdbAutoMatchType(vod, type) {
+  /* 季号按当前查的类型算，不按源站类型（跨类型兜底时源站是电影、查 TV 也要用标题里的季号） */
+  const season = type === 'tv' ? tmdbSeasonOf(vod.vod_name) : 0;
   const year = tmdbSourceYear(vod);
   const candidates = await tmdbSearchCandidates(vod, type);
-  let best = null, bestScore = 0, bestYearDiff = Infinity;
-  for (const { item, score } of candidates) {
+  const viable = [];    // 通过全部检查的候选
+  let yearWeak = null;  // 仅年份不合、标题分 1.0 的候选（重映年/源站年份错时兜底）
+  let yearWeakCount = 0;
+  const noteYearWeak = (item, s, ssn) => {
+    if (s !== 1) return;
+    yearWeakCount++;
+    if (yearWeakCount === 1) yearWeak = { item, score: s, season: ssn };
+  };
+  for (const { item, score, edge } of candidates) {
     const firstYear = tmdbYearOf(type === 'movie' ? item.release_date : item.first_air_date);
     let expectedYear = firstYear;
+    /* 按季分条目：候选标题自带“第X季”（如 315857“中国新声代 第六季”只有 S6），
+       用它自己的季号参与匹配，而不是一律按源站季号查 404。 */
+    let checkSeason = season;
     if (type === 'tv') {
-      if (item.number_of_seasons && season > Number(item.number_of_seasons)) continue;
-      if (season > 0) {
+      const candSeason = tmdbTitleSeason(item.name || item.title || '');
+      if (candSeason != null) checkSeason = candSeason;
+      if (checkSeason > 0) {
         /* 季存在性检查：第 N 季（N>=1）在条目里不存在就直接跳过该候选，
            不再像以前那样把 404 当成年份未知放行（空壳条目就是这么赢的）。
            季号为 0（标题里没写季）时不查，沿用首播年兜底。 */
-        expectedYear = await tmdbSeasonYear(item.id, season);
+        expectedYear = await tmdbSeasonYear(item.id, checkSeason);
         if (expectedYear === null) continue;
+      }
+      /* 空壳拦截：第 1 季候选只有 1 季 1 集且无任何播出年时跳过（232317 就是这么赢的） */
+      if (checkSeason === 1) {
+        const d = await tmdbSeriesDetails(item.id);
+        if (tmdbIsStubDetails(d)) continue;
       }
       if (year && expectedYear && Math.abs(year - expectedYear) > 1) {
         /* 季年份对不上：再看源站年份落不落在整部剧的播出跨度里。
            源站年份经常写错（入库年/最近更新年），只认单季年份会把对的条目筛掉
            （如 超飞 S2 源站 2022，71026 S2 是 2017）。 */
         const span = await tmdbSeriesSpan(item.id);
-        if (!span || year < span.min || year > span.max) continue;
+        if (!span || year < span.min || year > span.max) { noteYearWeak(item, score, checkSeason); continue; }
       } else if (year && !expectedYear) {
         /* 该季没有播出年（或条目没有首播年）：同样用整部剧的跨度兜底，
            而不是像以前那样直接放行（123880 超级飞侠大百科 S2 无播出年就是这么赢的）。 */
         const span = await tmdbSeriesSpan(item.id);
-        if (span && (year < span.min || year > span.max)) continue;
+        if (span && (year < span.min || year > span.max)) { noteYearWeak(item, score, checkSeason); continue; }
         if (!span && firstYear && year < firstYear - 1) continue;
       }
-    } else if (firstYear && year && Math.abs(year - firstYear) > 1) continue;
+    } else if (firstYear && year && Math.abs(year - firstYear) > 1) {
+      /* 电影年份放宽：标题分 1.0 且唯一时才放行（如火烧岛 2022 源站年是重映年，实为 1991 年版） */
+      noteYearWeak(item, score, 0);
+      continue;
+    }
     const diff = year && expectedYear ? Math.abs(year - expectedYear) : 999;
-    if (score > bestScore || (score === bestScore && diff < bestYearDiff)) {
-      bestScore = score; bestYearDiff = diff; best = item;
+    viable.push({ item, score, edge: !!edge, diff, season: checkSeason,
+      hasDate: firstYear > 0 || expectedYear > 0 });
+  }
+  const sortPool = arr => arr.sort((a, b) => {
+    /* 分差 0.05 以内算平手，让年份更近的赢（如数码宝贝 36199 与 36200 分差 0.013，
+       36199 年份对得上就该赢；分差大时仍以分数为准） */
+    if (Math.abs(a.score - b.score) > 0.05) return b.score - a.score;
+    return a.diff - b.diff;
+  });
+  const toResult = best => ({ tmdbId: Number(best.item.id), mediaType: type, season: best.season,
+    title: clean(best.item.title || best.item.name || best.item.original_title || best.item.original_name),
+    year: tmdbYearOf(type === 'movie' ? best.item.release_date : best.item.first_air_date), score: best.score });
+  /* 二段阈值：[0.65, 0.72) 的边缘候选仅在唯一可用时放行（降阈值只会放更多错的）；
+     多个边缘候选时，年份明显更近的那一个（diff 严格更小）也可以放行
+     （如玉响四部都是 0.7 分，只有第一部 342126 是 2015 年、diff 0）。 */
+  const solid = viable.filter(v => !v.edge);
+  let pool = [];
+  if (solid.length) pool = solid;
+  else if (viable.length === 1) pool = viable;
+  else if (viable.length > 1) {
+    const ranked = sortPool([...viable]);
+    if (ranked[0].diff < ranked[1].diff) pool = [ranked[0]];
+    else if (tmdbHasSeasonMarker(vod.vod_name)) {
+      /* 年份分不出时，用候选标题里的“第X部”号对源站季号，且只认唯一匹配 */
+      const srcSeason = tmdbSeasonOf(vod.vod_name);
+      const partMatch = ranked.filter(v =>
+        tmdbTitleSeason(clean(v.item.title || v.item.name || '')) === srcSeason);
+      if (partMatch.length === 1) pool = [partMatch[0]];
     }
   }
-  if (!best) return null;
-  return { tmdbId: Number(best.id), mediaType: type, season,
-    title: clean(best.title || best.name || best.original_title || best.original_name),
-    year: tmdbYearOf(type === 'movie' ? best.release_date : best.first_air_date), score: bestScore };
+  if (pool.length) {
+    const best = sortPool(pool)[0];
+    /* 无年份的候选让路给有年份的弱候选：没日期的条目（如 School Town）没有任何年份证据，
+       而弱候选是标题分 1.0 且年份只差 2 年的已知条目（如艺术学院 954905）。 */
+    if (!best.hasDate && yearWeak && yearWeakCount === 1) {
+      const w = yearWeak;
+      return { tmdbId: Number(w.item.id), mediaType: type, season: w.season,
+        title: clean(w.item.title || w.item.name || w.item.original_title || w.item.original_name),
+        year: tmdbYearOf(type === 'movie' ? w.item.release_date : w.item.first_air_date), score: w.score };
+    }
+    return toResult(best);
+  }
+  /* 年份弱候选：标题分 1.0、仅年份不合、且只有一个时放行；有两个以上说明有歧义，不放 */
+  if (yearWeak && yearWeakCount === 1) {
+    const w = yearWeak;
+    return { tmdbId: Number(w.item.id), mediaType: type, season: w.season,
+      title: clean(w.item.title || w.item.name || w.item.original_title || w.item.original_name),
+      year: tmdbYearOf(type === 'movie' ? w.item.release_date : w.item.first_air_date), score: w.score };
+  }
+  return null;
 }
 async function tmdbManualMatch(vod, id, mediaType, seasonOverride) {
   const n = Number(String(id || '').replace(/[^0-9]/g, ''));
@@ -946,6 +1182,8 @@ async function tmdbManualMatch(vod, id, mediaType, seasonOverride) {
     if (chosen === 'tv' && !(details.seasons || []).some(s => Number(s.season_number) === season))
       throw Object.assign(new Error('该 TMDB 条目没有第 ' + season + ' 季'), { status: 400 });
   }
+  /* 电影不存季号：以前传 season=5 会原样存进 tmdb_matches.season */
+  if (chosen === 'movie') season = 0;
   return { tmdbId: n, mediaType: chosen, season,
     title: clean(details.title || details.name || details.original_title || details.original_name),
     year: tmdbYearOf(chosen === 'movie' ? details.release_date : details.first_air_date), score: 1 };
@@ -969,8 +1207,9 @@ async function tmdbMatchVod(vod, opts = {}) {
   const id = Number(vod.vod_id);
   const existing = tmdbMap.get(id);
   if (existing && !opts.force) return existing;
-  // 同一作品正在后台匹配时，手动匹配等它结束再执行，而不是直接返回“匹配失败”。
-  if (tmdbInFlight.has(id)) {
+  /* 同一作品正在后台匹配时，等它结束再决定：避免两个 force 并发各起一个 job、后写者胜。
+     等完重查一遍在途状态——先醒来的那个起了新 job，后醒来的等它，而不是自己再起一个。 */
+  while (tmdbInFlight.has(id)) {
     try { await tmdbInFlight.get(id); } catch {}
     if (!opts.force) return tmdbMap.get(id) || null;
   }
@@ -1024,21 +1263,24 @@ async function runTmdbFull() {
         const vod = rowToVod(row);
         tmdbFull.current = clean(vod.vod_name);
         tmdbFull.processed++;
+        let didApi = false;
         try {
           if (tmdbMap.has(Number(row.vod_id))) { tmdbFull.skipped++; tmdbClearFailed(row.vod_id); }
-          else if (await tmdbMatchVod(vod)) { tmdbFull.matched++; tmdbClearFailed(row.vod_id); }
-          else tmdbFull.failed++;
+          else if (await tmdbMatchVod(vod)) { tmdbFull.matched++; tmdbClearFailed(row.vod_id); didApi = true; }
+          else { tmdbFull.failed++; didApi = true; }
         } catch (e) {
           tmdbFull.failed++;
           tmdbFull.error = e.message;
-          tmdbMarkFailed(row.vod_id, e.message);
+          /* 异常（限流/网络）不写进失败表：失败表只记“确实没匹配上”，否则一次限流就污染口径 */
           if (e.status === 401) tmdbFull.stopRequested = true;
           console.error('[tmdb] match failed #' + row.vod_id + ':', e.message);
+          didApi = true;
         }
         const cursor = { firstSeen: Number(row.first_seen_at) || 0, vodId: Number(row.vod_id) };
         tmdbFull.cursor = cursor;
         metaSet('tmdb_full_cursor', JSON.stringify(cursor));
-        await tmdbSleep(TMDB_DELAY_MS);
+        /* 只对真正调了 TMDB 的行 sleep：已匹配的行跳过不睡，否则 8.8 万行全量要 7.8 小时 */
+        if (didApi) await tmdbSleep(TMDB_DELAY_MS);
       }
     }
     if (!tmdbFull.stopRequested && TMDB_ENABLED) {
@@ -1084,10 +1326,10 @@ async function runTmdbIncremental() {
         try {
           if (tmdbMap.has(Number(row.vod_id))) { tmdbInc.processed++; tmdbClearFailed(row.vod_id); }
           else if (await tmdbMatchVod(vod)) { tmdbInc.matched++; tmdbInc.processed++; tmdbClearFailed(row.vod_id); }
-          else tmdbInc.failed++;
+          else { tmdbInc.failed++; tmdbInc.processed++; }
         } catch (e) {
-          tmdbInc.failed++; tmdbInc.error = e.message;
-          tmdbMarkFailed(row.vod_id, e.message);
+          tmdbInc.failed++; tmdbInc.processed++; tmdbInc.error = e.message;
+          /* 异常（限流/网络）不写进失败表：失败表只记“确实没匹配上” */
           if (e.status === 401) tmdbInc.stopRequested = true;
           console.error('[tmdb] incremental match failed #' + row.vod_id + ':', e.message);
         }
@@ -1116,9 +1358,9 @@ async function runTmdbRetryFailed() {
   try {
     for (const vodId of ids) {
       if (!TMDB_ENABLED || tmdbRetry.stopRequested) break;
-      const row = db.prepare('SELECT json FROM items WHERE vod_id=?').get(vodId);
+      const row = db.prepare('SELECT json, first_seen_at FROM items WHERE vod_id=?').get(vodId);
       if (!row) { tmdbClearFailed(vodId); continue; }
-      const vod = rowToVod({ json: row.json, first_seen_at: Date.now() });
+      const vod = rowToVod({ json: row.json, first_seen_at: row.first_seen_at });
       tmdbRetry.current = clean(vod.vod_name);
       tmdbRetry.processed++;
       try {
@@ -1128,7 +1370,7 @@ async function runTmdbRetryFailed() {
         else tmdbRetry.failed++;
       } catch (e) {
         tmdbRetry.failed++; tmdbRetry.error = e.message;
-        tmdbMarkFailed(vodId, e.message);
+        /* 异常（限流/网络）不写进失败表：失败表只记“确实没匹配上” */
         if (e.status === 401) tmdbRetry.stopRequested = true;
         console.error('[tmdb] retry failed #' + vodId + ':', e.message);
       }
@@ -2760,11 +3002,24 @@ async function handlePanel(req, res, path, method) {
       return send(res, 200, { ok: true, cleared: true });
     }
     try {
+      const existing = tmdbMap.get(vodId);
+      const isPureRematch = !body.tmdbId && !body.clear;
+      if (isPureRematch && existing && existing.source === 'manual') {
+        /* 纯“重新匹配”不静默覆盖人工指定：自动匹配只有和人工指定同一条目时才更新，
+           否则保留人工指定（自动匹配曾把海贼王真人版第二季错指到 316804 特别节目）。
+           先走不落库的 tmdbAutoMatch 比对，一致才落库。 */
+        const auto = await tmdbAutoMatch(vod);
+        if (auto && Number(auto.tmdbId) === Number(existing.tmdbId) && auto.mediaType === existing.mediaType) {
+          const saved = await tmdbMatchVod(vod, { force: true });
+          return send(res, 200, { ok: true, match: saved });
+        }
+        return send(res, 200, { ok: true, match: existing, keptManual: true });
+      }
       const match = await tmdbMatchVod(vod, { manualId: body.tmdbId, manualType: body.mediaType, season: body.season, force: true });
       if (!match) return send(res, 404, { ErrorMessage: '没有匹配到可靠的 TMDB 条目，可手动填写 ID' });
       return send(res, 200, { ok: true, match });
     } catch (e) {
-      if (!body.tmdbId) tmdbMarkFailed(vodId, e.message);
+      /* 异常（限流/网络）不写进失败表：失败表只记“确实没匹配上”，错误本身已返回给面板 */
       return send(res, e.status || 502, { ErrorMessage: e.message });
     }
   }
