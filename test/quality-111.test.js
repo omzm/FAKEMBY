@@ -1,0 +1,101 @@
+'use strict';
+/* 1.0.11 画质屏蔽回归：SPS 解析真实分辨率、等效宽度、屏蔽阈值、过滤谓词。
+   SPS 夹具是真实分片里取的 NAL（黑煞女 1920x1080、大胸小姨子 1280x720）。 */
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('node:vm');
+
+function extractFn(src, name) {
+  const m = new RegExp('(?:async\\s+)?function ' + name + '\\s*\\(').exec(src);
+  assert.ok(m, '找不到函数 ' + name);
+  const start = src.indexOf('{', m.index);
+  let depth = 0;
+  for (let j = start; j < src.length; j++) {
+    if (src[j] === '{') depth++;
+    else if (src[j] === '}') { depth--; if (!depth) return src.slice(m.index, j + 1); }
+  }
+  throw new Error('花括号不匹配：' + name);
+}
+const mediaSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server', '11-media.js'), 'utf8');
+const metaStore = {};
+const ctx = { Buffer, db: {}, metaGet: k => (k in metaStore ? metaStore[k] : null) };
+vm.createContext(ctx);
+const constM = /const QUALITY_MIN_WIDTH_DEFAULT = (\d+);/.exec(mediaSrc);
+assert.ok(constM, '找不到常量 QUALITY_MIN_WIDTH_DEFAULT');
+vm.runInContext('const QUALITY_MIN_WIDTH_DEFAULT = ' + constM[1] + ';\n' +
+  ['parseHlsSpsResolution', 'qualityEffWidth', 'qualityMinWidth'].map(n => extractFn(mediaSrc, n)).join('\n'), ctx);
+const t = ctx;
+
+// 真实 SPS：黑煞女 1920x1080、大胸小姨子 1280x720
+const SPS_1080P = '67640028acd940780227e5c044000003000400000300c83c60c658';
+const SPS_720P = '6764001facd9405005bb011000003e90000ea600f1831960';
+
+test('SPS 解析：真实 NAL 读出 1920x1080 与 1280x720', () => {
+  // vm 里的对象原型与主 realm 不同，铺回主 realm 再比对（1.0.9 的 span 测试同款问题）
+  assert.deepStrictEqual({ ...t.parseHlsSpsResolution(Buffer.from(SPS_1080P, 'hex')) }, { width: 1920, height: 1080 });
+  assert.deepStrictEqual({ ...t.parseHlsSpsResolution(Buffer.from(SPS_720P, 'hex')) }, { width: 1280, height: 720 });
+});
+
+test('SPS 解析：垃圾、截断、空输入返回 null，不抛错', () => {
+  assert.strictEqual(t.parseHlsSpsResolution(Buffer.from('hello world')), null);
+  assert.strictEqual(t.parseHlsSpsResolution(Buffer.from(SPS_1080P, 'hex').subarray(0, 5)), null);
+  assert.strictEqual(t.parseHlsSpsResolution(Buffer.alloc(0)), null);
+  assert.strictEqual(t.parseHlsSpsResolution(null), null);
+});
+
+test('等效宽度：宽银幕与 4:3 按高度折算，不误杀 1080p', () => {
+  assert.strictEqual(t.qualityEffWidth(1920, 802), 1920); // 宽银幕 1080p
+  assert.strictEqual(t.qualityEffWidth(1920, 1080), 1920);
+  assert.strictEqual(t.qualityEffWidth(1792, 1080), 1920); // 横向裁切的 1080p
+  assert.strictEqual(t.qualityEffWidth(1440, 1080), 1920); // 4:3 的 1080p
+  assert.strictEqual(t.qualityEffWidth(2560, 1440), 2560);
+  assert.strictEqual(t.qualityEffWidth(1280, 720), 1280); // 720p
+  assert.strictEqual(t.qualityEffWidth(1280, 564), 1280); // 宽银幕 720p
+  assert.strictEqual(t.qualityEffWidth(1080, 606), 1080);
+  assert.strictEqual(t.qualityEffWidth(656, 480), 853);
+  assert.strictEqual(t.qualityEffWidth(0, 0), 0);
+});
+
+test('屏蔽阈值：默认 1920，meta 可改，非法值回退', () => {
+  delete metaStore.quality_min_width;
+  assert.strictEqual(t.qualityMinWidth(), 1920);
+  metaStore.quality_min_width = '1280';
+  assert.strictEqual(t.qualityMinWidth(), 1280);
+  metaStore.quality_min_width = '0';
+  assert.strictEqual(t.qualityMinWidth(), 0);
+  metaStore.quality_min_width = 'abc';
+  assert.strictEqual(t.qualityMinWidth(), 1920);
+  metaStore.quality_min_width = '5000';
+  assert.strictEqual(t.qualityMinWidth(), 3840);
+  delete metaStore.quality_min_width;
+});
+
+test('过滤谓词：只屏蔽已探测且等效宽度低于阈值的条目', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE items(vod_id INTEGER PRIMARY KEY);
+    CREATE TABLE quality(vod_id INTEGER PRIMARY KEY, width INTEGER NOT NULL,
+      height INTEGER NOT NULL, eff_width INTEGER NOT NULL, probed_at INTEGER NOT NULL);`);
+  const insItem = db.prepare('INSERT INTO items(vod_id) VALUES(?)');
+  const insQ = db.prepare('INSERT INTO quality(vod_id,width,height,eff_width,probed_at) VALUES(?,?,?,?,?)');
+  for (let i = 1; i <= 7; i++) insItem.run(i);
+  insQ.run(1, 1920, 1080, 1920, 1); // 1080p，保留
+  insQ.run(2, 1792, 1080, 1920, 1); // 横向裁切的 1080p，保留
+  insQ.run(3, 1280, 720, 1280, 1); // 720p，屏蔽
+  insQ.run(4, 1080, 606, 1080, 1); // 低于 720p，屏蔽
+  insQ.run(6, 0, 0, 0, 1); // 探测过但读不到分辨率，保留（不凭猜测屏蔽）
+  insQ.run(7, 2560, 1440, 2560, 1); // 1440p，保留
+  // 5 号未探测，保留
+  const kept = db.prepare(`SELECT vod_id FROM items
+    WHERE vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ?)
+    ORDER BY vod_id`).all(1920).map(r => r.vod_id);
+  assert.deepStrictEqual(kept, [1, 2, 5, 6, 7]);
+  // 阈值 0（关闭屏蔽）时全部保留
+  const keptOff = db.prepare(`SELECT vod_id FROM items
+    WHERE vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ?)
+    ORDER BY vod_id`).all(0).map(r => r.vod_id);
+  assert.deepStrictEqual(keptOff, [1, 2, 3, 4, 5, 6, 7]);
+  db.close();
+});

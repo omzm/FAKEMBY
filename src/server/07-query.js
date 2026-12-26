@@ -68,6 +68,13 @@ function queryLocal({ libType, genreType, search, year, types, filters = [], uid
       args.push(...ids);
     }
   }
+  /* 画质屏蔽：已探测且等效宽度低于阈值的条目不进入播放器列表；
+     未探测（quality 里没有行）与读不到分辨率（width=0）的暂时保留。 */
+  const minW = qualityMinWidth();
+  if (minW > 0) {
+    where.push('i.vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ?)');
+    args.push(minW);
+  }
   const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
   if (!tmdbTvIndex.size) {
     const plain = clause.replace(/\bi\./g, '');
@@ -103,9 +110,12 @@ function queryLocal({ libType, genreType, search, year, types, filters = [], uid
   return { list: rows.map(rowToVod), total };
 }
 function latestLocal(libType, limit) {
+  const minW = qualityMinWidth();
+  const qf = minW > 0 ? ' AND vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ?)' : '';
+  const qa = minW > 0 ? [minW] : [];
   const rows = libType
-    ? db.prepare('SELECT json, first_seen_at FROM items WHERE type_id_1=? ORDER BY first_seen_at DESC, vod_time_add DESC LIMIT ?').all(libType, limit)
-    : db.prepare('SELECT json, first_seen_at FROM items ORDER BY first_seen_at DESC, vod_time_add DESC LIMIT ?').all(limit);
+    ? db.prepare('SELECT json, first_seen_at FROM items WHERE type_id_1=?' + qf + ' ORDER BY first_seen_at DESC, vod_time_add DESC LIMIT ?').all(libType, ...qa, limit)
+    : db.prepare('SELECT json, first_seen_at FROM items WHERE 1=1' + qf + ' ORDER BY first_seen_at DESC, vod_time_add DESC LIMIT ?').all(...qa, limit);
   return rows.map(rowToVod);
 }
 const allLibsComplete = () => !!db && SYNC_LIBS.every(l => libComplete(l.type));

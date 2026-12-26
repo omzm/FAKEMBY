@@ -91,7 +91,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, await handleItems(url, uid));
     if ((m = /^\/Users\/[^/]+\/Items\/([^/]+)$/.exec(path)) || (m = /^\/Items\/([^/]+)$/.exec(path))) {
       const item = await itemById(m[1], uid);
-      for (const s of item.MediaSources || []) probeHls(s.Path); // 进详情页即预热，不等待
+      const vid = /^czzy-(?:vod|season|ep)-(\d+)/.exec(m[1]);
+      for (const s of item.MediaSources || []) probeHls(s.Path, vid ? Number(vid[1]) : 0); // 进详情页即预热，不等待
       return send(res, 200, item);
     }
     if ((m = /^\/Shows\/([^/]+)\/Seasons$/.exec(path))) {
@@ -166,13 +167,13 @@ const server = http.createServer(async (req, res) => {
     if ((m = /^\/Items\/([^/]+)\/PlaybackInfo$/.exec(path))) {
       if (method === 'POST') await readBody(req);
       const t0 = Date.now();
-      const { ep } = await resolvePlayable(m[1], true, uid); // 短缓存，见 PLAY_CACHE_MIN
+      const { vod, ep } = await resolvePlayable(m[1], true, uid); // 短缓存，见 PLAY_CACHE_MIN
       const t1 = Date.now();
       /* 探测不阻塞起播：最多等 800ms，超时的放后台跑完进缓存，
          本次先用默认媒体信息返回播放地址 */
       const probes = await Promise.all(ep.sources.map(s =>
         Promise.race([
-          probeHls(s.url).catch(() => null),
+          probeHls(s.url, vod && vod.vod_id).catch(() => null),
           new Promise(r => setTimeout(() => r(null), 800)),
         ])));
       console.log(`[playinfo] ${m[1]} detail=${t1 - t0}ms probe=${Date.now() - t1}ms`);

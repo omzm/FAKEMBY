@@ -35,6 +35,14 @@ try {
     CREATE TABLE IF NOT EXISTS tmdb_failed(
       vod_id INTEGER PRIMARY KEY, error TEXT, attempts INTEGER DEFAULT 1, updated_at INTEGER);
     CREATE INDEX IF NOT EXISTS idx_tmdb_failed_updated ON tmdb_failed(updated_at);
+    /* 画质探测结果：width/height 是视频流真实分辨率（解析分片 SPS 得到），
+       eff_width 是等效宽度 max(width, height*16/9)——宽银幕片（1920x808）与
+       4:3 片（1440x1080）按高度折算后也是 1080p，不按高度误杀；width=0 表示
+       已探测但读不到分辨率（无播放地址/无分片/非 H.264），下次不再重复探测。 */
+    CREATE TABLE IF NOT EXISTS quality(
+      vod_id INTEGER PRIMARY KEY, width INTEGER NOT NULL, height INTEGER NOT NULL,
+      eff_width INTEGER NOT NULL, probed_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_quality_eff ON quality(eff_width);
     CREATE TABLE IF NOT EXISTS full_seen(
       lib_type INTEGER NOT NULL, vod_id INTEGER NOT NULL, PRIMARY KEY(lib_type, vod_id));`);
   /* 旧版把短剧等库本体（如 type_id=5）算成 type_id_1=0，掉进孤儿库浏览不到；

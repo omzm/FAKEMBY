@@ -71,6 +71,22 @@ function tmdbCard(t){
     '<div class="tmdb-results" id="tmdbResults"></div>'+
     '<p class="hint">匹配有误时点「指定 ID」修正。</p></section>');
 }
+function qualityCard(q){
+  q=q||{};var running=!!q.running,done=!!q.done,started=!!q.started;
+  var minW=Number(q.minWidth||1920);
+  var tag=running?'探测中':(done?'已探完':'未开始');
+  var tagCls=running?'warn':(done?'ok':'');
+  var detail=running?('已处理 '+fmt(q.processed||0)+(q.current?' · 正在：'+esc(q.current):'')):(done?'全库已探测一遍':(started?'上次中断，下次继续':'从新入库倒序开始'));
+  return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>画质屏蔽</h2><p class="card-sub">探测真实分辨率，等效宽度低于阈值的条目不进入播放器列表（宽银幕片按高度折算，不误杀）</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
+  '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已探测 <b>'+fmt(q.probed||0)+'</b> 条 · 已屏蔽 <b>'+fmt(q.blocked||0)+'</b> 条</span><span>阈值 '+fmt(minW)+'px</span></div></div>'+
+  '<div class="tmdb-state"><span>'+detail+'</span><span></span></div>'+
+  '<div class="tmdb-actions"><button class="btn" type="button" onclick="startQualityProbe()" '+(running?'disabled':'')+'>'+(running?'探测中…':(done?'重新探测':(started?'继续探测':'开始探测')))+'</button><button class="ghost" type="button" onclick="stopQualityProbe()" '+(running?'':'disabled')+'>停止探测</button><button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
+  '<form class="setting-row" onsubmit="saveQualityMinWidth(event)"><label class="field"><span>屏蔽阈值（等效宽度 px，720p 及以下都屏蔽填 1920）</span><input id="qualityMinWidth" type="number" min="0" max="3840" step="1" value="'+minW+'"></label><button class="btn" type="submit">保存阈值</button></form>'+
+  '<p class="hint">只对已探测的条目生效；未探测的暂时保留，后台探测会逐步覆盖全库。改阈值立即生效，不用重启。</p></section>';
+}
+async function startQualityProbe(){try{await api('/panel/api/quality/start',{method:'POST',body:JSON.stringify({})});await main();toast('画质探测已启动','ok');}catch(ex){toast(ex.message,'err');}}
+async function stopQualityProbe(){try{await api('/panel/api/quality/stop',{method:'POST'});toast('已请求停止画质探测','ok');await main();}catch(ex){toast(ex.message,'err');}}
+async function saveQualityMinWidth(e){e.preventDefault();var v=document.getElementById('qualityMinWidth');try{await api('/panel/api/quality/min-width',{method:'POST',body:JSON.stringify({width:Number(v.value)||0})});await main();toast('阈值已保存','ok');}catch(ex){toast(ex.message,'err');}}
 function renderTmdbResults(items){
   var box=document.getElementById('tmdbResults');if(!box)return;
   items=items||[];
@@ -310,7 +326,8 @@ async function main(){
     '<div class="nums"><div><span>条目总数</span><b>'+total+'</b></div><div><span>今日新增</span><b>'+fmt(today.added)+'</b></div><div><span>今日更新</span><b>'+fmt(today.updated)+'</b></div></div>'+
     '<section class="card addr"><div><span class="card-sub">播放器里添加的服务器地址</span><code>'+esc(addr)+'</code></div><button class="ghost" type="button" onclick="copyAddr()">复制</button></section>'+
     card('媒体库','上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量','<span class="tag '+syncCls+'">'+syncTag+'</span>',
-      '<div class="lib-list"><div class="lib-row lib-head"><span>名称</span><span class="lib-count">条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>'))+
+      '<div class="lib-list"><div class="lib-row lib-head"><span>名称</span><span class="lib-count">条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>')+
+    qualityCard(st.quality))+
   view('today',todayTitle(),'<div id="todayBox"><div class="empty">加载中…</div></div><button class="ball" id="todayBall" type="button" onclick="switchToday()" title="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'" aria-label="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'">'+ICO.sync+'<span>'+(todayMatched?'入库':'匹配')+'</span></button>')+
   view('tmdb','匹配',tmdbCard(st.tmdb))+
   view('users','账号',

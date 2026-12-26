@@ -67,7 +67,7 @@ async function handlePanel(req, res, path, method) {
   if (path === '/panel/api/status') {
     const sessCount = db ? new Map(db.prepare('SELECT user_id, COUNT(*) c FROM sessions GROUP BY user_id').all().map(r => [r.user_id, Number(r.c)])) : new Map();
     return send(res, 200, { port: PORT, serverName: SERVER_NAME, version: SERVER_VERSION,
-      sync: syncStatus(), tmdb: tmdbStatus(),
+      sync: syncStatus(), tmdb: tmdbStatus(), quality: qualityStatus(),
       update: updater.publicSnapshot(DATA_DIR, SERVER_VERSION),
       users: listUsers().map(u => ({ id: u.id, username: u.username, created_at: u.created_at,
         sessions: sessCount.get(u.id) || 0 })) });
@@ -196,6 +196,23 @@ async function handlePanel(req, res, path, method) {
   if (path === '/panel/api/tmdb/full/stop' && method === 'POST') {
     stopTmdbFull();
     return send(res, 200, { ok: true, ...tmdbStatus() });
+  }
+  if (path === '/panel/api/quality/start' && method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const started = startQualityProbe(!!body.reset);
+      return send(res, started ? 202 : 409, { started, quality: qualityStatus() });
+    } catch (e) { return send(res, e.status || 400, { ErrorMessage: e.message }); }
+  }
+  if (path === '/panel/api/quality/stop' && method === 'POST') {
+    stopQualityProbe();
+    return send(res, 200, { ok: true, quality: qualityStatus() });
+  }
+  if (path === '/panel/api/quality/min-width' && method === 'POST') {
+    const body = await readBody(req);
+    const w = Math.max(0, Math.min(3840, Math.floor(Number(body.width) || 0)));
+    metaSet('quality_min_width', String(w));
+    return send(res, 200, { ok: true, quality: qualityStatus() });
   }
   if (path === '/panel/api/tmdb/search' && method === 'GET') {
     if (!db) return send(res, 503, { ErrorMessage: '数据库不可用' });
