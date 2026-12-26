@@ -323,6 +323,7 @@ async function main(){
   '</main></div>'+
   '<div class="modal-mask" id="modalMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><h3 id="modalTitle"></h3><p id="modalDesc"></p><label class="field" id="modalField" hidden><span id="modalLabel">新密码</span><input id="modalInput" type="password" autocomplete="new-password" placeholder="至少 6 位"></label><p class="form-msg err" id="modalErr"></p><div class="modal-actions"><button class="ghost" id="modalCancel" type="button">取消</button><button class="btn" id="modalOk" type="button">确认</button></div></div></div>'+
   '<div class="modal-mask" id="devicesMask" hidden><div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="devicesTitle" style="width:min(100%,460px)"><h3 id="devicesTitle">登录设备</h3><div id="devicesBody" style="margin-top:10px"></div></div></div>'+
+  '<div class="modal-mask" id="detailMask" hidden><div class="modal-card detail-card" role="dialog" aria-modal="true" aria-labelledby="detailTitle"><button class="icon-btn detail-close" type="button" id="detailCloseBtn" onclick="closeDetail()" aria-label="关闭">×</button><div id="detailBody"><div class="empty">加载中…</div></div><div class="detail-actions"><button class="ghost" type="button" onclick="closeDetail()">关闭</button></div></div></div>'+
   '<div class="toast" id="toast"></div>';
   Object.keys(keep).forEach(function(id){var el=document.getElementById(id);if(el)el.value=keep[id];});
   bindUserActions();
@@ -360,7 +361,7 @@ async function loadToday(more){
     }).join('');
     var cards=todayList.map(function(it){
       var t=new Date(it.addedAt),p=function(n){return String(n).padStart(2,'0');};
-      return '<figure class="poster"><div><span>'+esc(it.name)+'</span>'+(d.keySet?'<img loading="lazy" alt="" src="/panel/api/poster/'+Number(it.vodId)+'" onerror="this.remove()">':'')+'</div>'+
+      return '<figure class="poster" data-vod="'+Number(it.vodId)+'" role="button" tabindex="0" aria-label="查看 '+esc(it.name)+'"><div><span>'+esc(it.name)+'</span>'+(d.keySet?'<img loading="lazy" alt="" src="/panel/api/poster/'+Number(it.vodId)+'" onerror="this.remove()">':'')+'</div>'+
         '<figcaption><b title="'+esc(it.name)+'">'+esc(it.name)+'</b><small>'+'<em style="font-style:normal">'+(it.year?esc(it.year)+' · ':'')+'</em>'+esc(it.remarks||'')+'<em style="font-style:normal"> · '+p(t.getHours())+':'+p(t.getMinutes())+'</em></small></figcaption></figure>';
     }).join('');
     box.innerHTML=(d.keySet?'':'<p class="hint">还没有配置 TMDB API Key，到<a href="#tmdb">匹配</a>页填写后即可显示海报。</p>')+
@@ -369,6 +370,56 @@ async function loadToday(more){
       (todayList.length<d.total?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadToday(true)">加载更多</button></div>':'');
   }catch(e){if(seq===todaySeq)box.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
 }
+function detailHtml(d){
+  var rows=[];
+  function row(k,v){if(v!==''&&v!==null&&v!==undefined&&v!==0)rows.push('<div><span>'+esc(k)+'</span><b title="'+esc(String(v))+'">'+esc(String(v))+'</b></div>');}
+  row('媒体库',d.typeName||'');
+  row('年份',d.year||'');
+  row('评分',d.score||'');
+  row('类型',d.class||'');
+  row('主演',d.actor||'');
+  row('导演',d.director||'');
+  row('地区',d.area||'');
+  row('语言',d.lang||'');
+  row('集数',d.total?('共 '+d.total+' 集'):'');
+  row('状态',d.serial?(d.isend?'已完结':'连载中'):'');
+  if(d.tmdb)row('TMDB',d.tmdb.title+(d.tmdb.year?' ('+d.tmdb.year+')':''));
+  row('入库时间',d.addedAt?new Date(d.addedAt).toLocaleString('zh-CN',{hour12:false}):'');
+  var sub=d.sub?'<p class="detail-sub">'+esc(d.sub)+'</p>':'';
+  var rem=d.remarks?'<p class="detail-rem">'+esc(d.remarks)+'</p>':'';
+  return '<div class="detail-top"><div class="detail-poster">'+(d.poster?'<img src="/panel/api/poster/'+Number(d.vodId)+'" alt="" onerror="this.remove()">':'')+'<span>'+esc(d.name)+'</span></div>'+
+    '<div class="detail-head"><h3 id="detailTitle">'+esc(d.name)+'</h3>'+(d.en?'<p class="detail-en">'+esc(d.en)+'</p>':'')+sub+rem+'</div></div>'+
+    (rows.length?'<div class="detail-meta">'+rows.join('')+'</div>':'');
+}
+async function openItemDetail(vodId){
+  var mask=document.getElementById('detailMask');if(!mask)return;
+  var body=document.getElementById('detailBody');
+  body.innerHTML='<div class="empty">加载中…</div>';
+  mask.hidden=false;mask.classList.remove('closing');mask.classList.add('open');
+  try{
+    var d=await api('/panel/api/item/'+Number(vodId));
+    if(mask.hidden)return;
+    body.innerHTML=detailHtml(d);
+  }catch(e){if(!mask.hidden)body.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
+  var c=document.getElementById('detailCloseBtn');if(c)c.focus();
+}
+function closeDetail(){
+  var mask=document.getElementById('detailMask');if(!mask||mask.hidden)return;
+  mask.classList.remove('open');mask.classList.add('closing');
+  setTimeout(function(){mask.hidden=true;mask.classList.remove('closing');},150);
+}
+document.addEventListener('click',function(e){
+  var dm=document.getElementById('detailMask');
+  if(dm&&e.target===dm){closeDetail();return;}
+  var f=e.target.closest?e.target.closest('.poster[data-vod]'):null;
+  if(f)openItemDetail(Number(f.dataset.vod));
+});
+document.addEventListener('keydown',function(e){
+  if(e.key==='Escape')closeDetail();
+  if((e.key==='Enter'||e.key===' ')&&e.target&&e.target.classList&&e.target.classList.contains('poster')&&e.target.dataset.vod){
+    e.preventDefault();openItemDetail(Number(e.target.dataset.vod));
+  }
+});
 var TABS=[['home','概览'],['today','今日入库'],['tmdb','匹配'],['users','账号'],['system','系统']];
 function showTab(){
   var cur=location.hash.slice(1);if(!TABS.some(function(t){return t[0]===cur;}))cur='home';

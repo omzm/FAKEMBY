@@ -87,8 +87,6 @@ const DEFAULT_SOURCE_CONFIG = {
     { type: 2, name: '连续剧', collection: 'tvshows', tmdb: true },
     { type: 4, name: '动漫', collection: 'tvshows', tmdb: true },
     { type: 3, name: '综艺', collection: 'tvshows', tmdb: true },
-    { type: 5, name: '短剧', collection: 'tvshows', tmdb: false },
-    { type: 8, name: '体育', collection: 'tvshows', tmdb: false },
   ],
   subgenres: {
     1: [[101,'动作片'],[102,'喜剧片'],[103,'科幻片'],[104,'恐怖片'],[105,'爱情片'],[106,'剧情片'],[107,'战争片'],[6,'纪录片'],[108,'动画片'],[109,'伦理片']],

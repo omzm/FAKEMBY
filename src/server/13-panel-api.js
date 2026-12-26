@@ -91,6 +91,27 @@ async function handlePanel(req, res, path, method) {
       return send(res, 404, null);
     }
   }
+  if ((m = /^\/panel\/api\/item\/(\d+)$/.exec(path)) && method === 'GET') {
+    const vod = localVod(m[1]);
+    if (!vod) return send(res, 404, { ErrorMessage: '找不到该条目' });
+    const match = tmdbMap.get(Number(m[1]));
+    const lib = LIBRARIES.find(l => l.type === Number(vod.type_id_1));
+    return send(res, 200, {
+      vodId: Number(vod.vod_id), name: clean(vod.vod_name), sub: clean(vod.vod_sub),
+      en: clean(vod.vod_en), year: Number(String(vod.vod_year || '').slice(0, 4)) || 0,
+      score: Number(vod.vod_score) || 0,
+      type: Number(vod.type_id_1) || 0, typeName: lib ? lib.name : (clean(vod.type_name) || ''),
+      remarks: clean(vod.vod_remarks), class: clean(vod.vod_class),
+      actor: clean(vod.vod_actor), director: clean(vod.vod_director),
+      area: clean(vod.vod_area), lang: clean(vod.vod_lang),
+      total: Number(vod.vod_total) || 0, serial: Number(vod.vod_serial) || 0,
+      isend: Number(vod.vod_isend) || 0, pubdate: clean(vod.vod_pubdate),
+      addedAt: Number(vod._first_seen_at) || 0,
+      tmdb: match ? { tmdbId: match.tmdbId, mediaType: match.mediaType, season: match.season,
+        title: match.title || '', year: match.year || 0 } : null,
+      poster: !!TMDB_KEY,
+    });
+  }
   if (path === '/panel/api/logs' && method === 'GET') {
     return send(res, 200, { items: LOG_BUF.slice(-300) });
   }
