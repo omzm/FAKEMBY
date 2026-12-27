@@ -18,6 +18,30 @@ async function tmdbPosterPath(vod) {
   return poster;
 }
 /* 两个口径：默认按入库时间（first_seen_at）；matched=true 与「匹配」页的“今日 +N”一致（matched_at）。 */
+function searchMatchedItems(q, type, start) {
+  /* 今日入库页的搜索：只搜本地已匹配的条目。匹配源站标题、TMDB 标题与
+     原始 JSON（拼音/副标题在 JSON 里，如 yijuexinglai）；LIKE 转义 % _ \，
+     按匹配时间倒序，每页 60 条。 */
+  if (!db) return { items: [], total: 0, libraries: [] };
+  const needle = '%' + String(q || '').replace(/[%_\\]/g, '\\$&') + '%';
+  const cond = "i.name LIKE ? ESCAPE '\\' OR m.title LIKE ? ESCAPE '\\' OR i.json LIKE ? ESCAPE '\\'";
+  const from = 'FROM items i JOIN tmdb_matches m ON m.vod_id=i.vod_id WHERE i.type_id_1 ' + tmdbTypeSql() +
+    ' AND (' + cond + ')';
+  const counts = db.prepare('SELECT i.type_id_1 t, COUNT(*) c ' + from + ' GROUP BY i.type_id_1').all(needle, needle, needle);
+  const libraries = LIBRARIES.map(l => ({ type: l.type, name: l.name,
+    count: Number((counts.find(r => Number(r.t) === l.type) || {}).c || 0) })).filter(l => l.count);
+  const total = counts.reduce((n, r) => n + (!type || Number(r.t) === type ? Number(r.c) : 0), 0);
+  const args = type ? [needle, needle, needle, type] : [needle, needle, needle];
+  /* 标题命中（源站标题或 TMDB 标题）排在简介/拼音命中前面：搜“一觉醒来”时
+     正片 143 应在最前，而不是按匹配时间排在一堆简介里带这四个字的条目后面。 */
+  const rows = db.prepare('SELECT i.json, i.first_seen_at, m.matched_at AS at ' + from + (type ? ' AND i.type_id_1=?' : '') +
+    " ORDER BY (i.name LIKE ? ESCAPE '\\' OR m.title LIKE ? ESCAPE '\\') DESC, m.matched_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?").all(...args, needle, needle, start);
+  return { total, libraries, items: rows.map(r => {
+    const v = rowToVod(r);
+    return { vodId: Number(v.vod_id), name: clean(v.vod_name), year: Number(String(v.vod_year || '').slice(0, 4)) || 0,
+      remarks: clean(v.vod_remarks), addedAt: Number(r.at) };
+  }) };
+}
 function todayItems(type, start, matched) {
   if (!db) return { items: [], total: 0, libraries: [] };
   const since = new Date(); since.setHours(0, 0, 0, 0);
@@ -75,6 +99,12 @@ async function handlePanel(req, res, path, method) {
   if (path === '/panel/api/today' && method === 'GET') {
     const q = new URL(req.url, 'http://localhost').searchParams;
     return send(res, 200, { ...todayItems(Number(q.get('type')) || 0, Math.max(0, Number(q.get('start')) || 0), q.get('matched') === '1'), keySet: !!TMDB_KEY });
+  }
+  if (path === '/panel/api/matched/search' && method === 'GET') {
+    const q = new URL(req.url, 'http://localhost').searchParams;
+    const query = String(q.get('q') || '').trim();
+    if (!query) return send(res, 200, { items: [], total: 0, libraries: [], keySet: !!TMDB_KEY });
+    return send(res, 200, { ...searchMatchedItems(query, Number(q.get('type')) || 0, Math.max(0, Number(q.get('start')) || 0)), keySet: !!TMDB_KEY });
   }
   if ((m = /^\/panel\/api\/poster\/(\d+)$/.exec(path)) && method === 'GET') {
     const vod = localVod(m[1]);

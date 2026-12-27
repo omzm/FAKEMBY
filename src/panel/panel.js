@@ -318,7 +318,7 @@ async function main(){
   function card(title,sub,extra,body){return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>'+title+'</h2><p class="card-sub">'+sub+'</p></div></div>'+extra+'</div>'+body+'</section>';}
   function view(id,title,body){return '<div class="view" data-view="'+id+'"><div class="head"><h1>'+title+'</h1>'+(id==='home'?'<button class="btn js-sync" type="button" onclick="runSync()" '+(running?'disabled':'')+'>'+ICO.sync+(running?'同步中…':'立即同步')+'</button>':'')+'</div>'+body+'</div>';}
   var icons={home:ICO.server,today:ICO.plus,tmdb:ICO.tmdb,users:ICO.users,system:ICO.sync};
-  var keep={};['nu','np','tmdbKey'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});
+  var keep={};['nu','np','tmdbKey','todaySearchInput'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});
   app.innerHTML='<div class="shell"><aside class="side"><div class="brand"><span class="brand-mark">'+ICO.play+'</span>FAKEMBY</div>'+
   '<nav class="nav">'+TABS.map(function(t){return '<a href="#'+t[0]+'" data-tab="'+t[0]+'">'+icons[t[0]]+'<span>'+t[1]+'</span></a>';}).join('')+'</nav>'+
   '<div class="side-foot"><span class="conn'+(running?' warn':'')+'"><i></i>'+(running?'同步中':'运行中')+'</span><button class="icon-btn" type="button" onclick="logout()" title="退出面板">'+ICO.logout+'</button></div></aside><main>'+
@@ -328,7 +328,7 @@ async function main(){
     card('媒体库','上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量','<span class="tag '+syncCls+'">'+syncTag+'</span>',
       '<div class="lib-list"><div class="lib-row lib-head"><span>名称</span><span class="lib-count">条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>')+
     qualityCard(st.quality))+
-  view('today',todayTitle(),'<div id="todayBox"><div class="empty">加载中…</div></div><button class="ball" id="todayBall" type="button" onclick="switchToday()" title="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'" aria-label="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'">'+ICO.sync+'<span>'+(todayMatched?'入库':'匹配')+'</span></button>')+
+  view('today',todayTitle(),'<div class="today-search"><input id="todaySearchInput" type="search" enterkeyhint="search" autocomplete="off" placeholder="搜索本地已匹配的影视…" value="'+esc(todaySearch)+'" oninput="onTodaySearchInput(this.value)"></div><div id="todayBox"><div class="empty">加载中…</div></div><button class="ball" id="todayBall" type="button" onclick="switchToday()" title="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'" aria-label="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'">'+ICO.sync+'<span>'+(todayMatched?'入库':'匹配')+'</span></button>')+
   view('tmdb','匹配',tmdbCard(st.tmdb))+
   view('users','账号',
     card('播放账号','在播放器里用这些账号登录','<span class="tag">'+(st.users||[]).length+' 个</span>',users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有账号</div>')+
@@ -356,6 +356,28 @@ document.addEventListener('click',function(e){var dm=document.getElementById('de
 function copyAddr(){var v=location.origin;if(navigator.clipboard)navigator.clipboard.writeText(v).then(function(){toast('已复制');},function(){toast('复制失败，请手动复制','err');});else toast('HTTP 下无法自动复制，请手动选中','err');}
 var logTimer=null,errOnly=false,syncTimer=null;
 var todayType=0,todayList=[],todaySeq=0,todayMatched=false,todayCache={};
+var todaySearch='',todaySearchTimer=null;
+function loadTodayOrSearch(more){if(todaySearch)loadTodaySearch(more);else loadToday(more);}
+function onTodaySearchInput(v){
+  todaySearch=String(v||'').trim();
+  clearTimeout(todaySearchTimer);
+  if(!todaySearch){todayType=0;loadToday();return;}
+  todaySearchTimer=setTimeout(function(){loadTodaySearch(false);},300);
+}
+function clearTodaySearch(){
+  todaySearch='';var inp=document.getElementById('todaySearchInput');if(inp)inp.value='';
+  todayType=0;loadToday();
+}
+async function loadTodaySearch(more){
+  var box=document.getElementById('todayBox');if(!box)return;
+  var seq=++todaySeq;
+  if(!more)box.classList.add('switching');
+  try{
+    var d=await api('/panel/api/matched/search?q='+encodeURIComponent(todaySearch)+'&type='+todayType+'&start='+(more?todayList.length:0));
+    if(seq!==todaySeq)return;
+    renderToday(d,more);
+  }catch(e){box.classList.remove('switching');if(seq===todaySeq)box.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
+}
 function todayTitle(){return todayMatched?'今日匹配入库':'今日入库';}
 function switchToday(){
   todayMatched=!todayMatched;todayType=0;todayList=[];
@@ -363,14 +385,14 @@ function switchToday(){
   document.querySelector('[data-view="today"] h1').textContent=todayTitle();
   var ball=document.getElementById('todayBall');ball.querySelector('span').textContent=todayMatched?'入库':'匹配';ball.setAttribute('aria-label','切换到'+next);ball.title='切换到'+next;
   document.getElementById('todayBox').innerHTML='<div class="empty">加载中…</div>';
-  window.scrollTo(0,0);loadToday();
+  window.scrollTo(0,0);loadTodayOrSearch();
 }
 function renderToday(d,more){
   var box=document.getElementById('todayBox');if(!box)return;
   todayList=more?todayList.concat(d.items):d.items;
   var all=d.libraries.reduce(function(n,l){return n+l.count;},0);
   var chips=[{type:0,name:'全部',count:all}].concat(d.libraries).map(function(l){
-    return '<button type="button" data-type="'+Number(l.type)+'" class="ghost sm'+(l.type===todayType?' on':'')+'" aria-pressed="'+(l.type===todayType)+'" onclick="todayType='+Number(l.type)+';loadToday()">'+esc(l.name)+' '+fmt(l.count)+'</button>';
+    return '<button type="button" data-type="'+Number(l.type)+'" class="ghost sm'+(l.type===todayType?' on':'')+'" aria-pressed="'+(l.type===todayType)+'" onclick="todayType='+Number(l.type)+';loadTodayOrSearch()">'+esc(l.name)+' '+fmt(l.count)+'</button>';
   }).join('');
   var cards=todayList.map(function(it){
     var t=new Date(it.addedAt),p=function(n){return String(n).padStart(2,'0');};
@@ -379,9 +401,10 @@ function renderToday(d,more){
   }).join('');
   var cls=d.total===1?' solo':(d.total===2?' few':'');
   box.innerHTML=(d.keySet?'':'<p class="hint">还没有配置 TMDB API Key，到<a href="#tmdb">匹配</a>页填写后即可显示海报。</p>')+
+    (todaySearch?'<p class="hint">搜索「'+esc(todaySearch)+'」找到 '+fmt(d.total)+' 条已匹配 · <a href="javascript:void(0)" onclick="clearTodaySearch()">清除搜索</a></p>':'')+
     '<div class="chips">'+chips+'</div>'+
-    (cards?'<div class="posters'+cls+'">'+cards+'</div>':'<div class="empty">'+(todayMatched?'今天还没有匹配到的影视':'今天还没有新入库的影视')+'</div>')+
-    (todayList.length<d.total?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadToday(true)">加载更多</button></div>':'');
+    (cards?'<div class="posters'+cls+'">'+cards+'</div>':'<div class="empty">'+(todaySearch?'没有找到已匹配的「'+esc(todaySearch)+'」':(todayMatched?'今天还没有匹配到的影视':'今天还没有新入库的影视'))+'</div>')+
+    (todayList.length<d.total?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadTodayOrSearch(true)">加载更多</button></div>':'');
   requestAnimationFrame(function(){box.classList.remove('switching');});
 }
 async function loadToday(more){
@@ -458,7 +481,7 @@ function showTab(){
   document.querySelectorAll('[data-view]').forEach(function(v){v.classList.toggle('on',v.dataset.view===cur);});
   document.querySelectorAll('[data-tab]').forEach(function(a){a.classList.toggle('on',a.dataset.tab===cur);});
   var box=document.getElementById('todayBox');
-  if(cur==='today'&&box&&!box.dataset.loaded){box.dataset.loaded='1';loadToday();}
+  if(cur==='today'&&box&&!box.dataset.loaded){box.dataset.loaded='1';loadTodayOrSearch();}
 }
 window.addEventListener('hashchange',function(){var b=document.getElementById('todayBox');if(b)delete b.dataset.loaded;showTab();window.scrollTo(0,0);});
 function refreshWhenIdle(){
