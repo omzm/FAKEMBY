@@ -2090,7 +2090,9 @@ function siblingSeasonVods(vodId) {
     if (!r || r.mediaType !== 'tv' || Number(r.tmdbId) !== Number(rec.tmdbId)) continue;
     const vod = localVod(id);
     if (!vod || parentTypeOf(vod) !== parent) continue;
-    const season = Number(r.season) || 1;
+    /* 季号 0 是特别季：Number(0) || 1 会把特别季吞进第 1 季（路德维希圣诞特别集
+       1.0.19 已指到第 0 季，季列表里仍只有 1、2 季）。只在季号缺失时回落到 1。 */
+    const season = Number.isFinite(Number(r.season)) ? Number(r.season) : 1;
     const prev = bySeason.get(season);
     if (!prev || (epCount(vod) || 0) > (epCount(prev) || 0)) bySeason.set(season, vod);
   }
@@ -2102,11 +2104,17 @@ function stripSeasonSuffix(name) {
   const raw = String(name || '');
   return raw.replace(SEASON_SUFFIX_RE, '').trim() || raw;
 }
+/* 系列代表：季号最小的正片季；只有特别季时才用特别季本身。
+   siblings 按季号升序，第 0 季在最前，直接取 [0] 会把系列名变成特别集的标题。 */
+function seriesRepVod(siblings, fallback) {
+  if (!siblings || !siblings.length) return fallback;
+  return siblings.find(v => tmdbSeasonFor(v) > 0) || siblings[0];
+}
 function seriesInfoForVod(vod) {
   const base = vod && typeof vod === 'object' ? vod : localVod(vod);
   const vodId = Number(base ? base.vod_id : vod);
   const siblings = Number.isFinite(vodId) ? siblingSeasonVods(vodId) : null;
-  const rep = siblings && siblings.length ? siblings[0] : (base || vod);
+  const rep = seriesRepVod(siblings, base || vod);
   const merged = !!(siblings && siblings.length > 1);
   const name = clean(rep && rep.vod_name);
   return {
@@ -2135,7 +2143,7 @@ function mergedVodItems(list, uid, opts = {}) {
       if (seen.has(key)) continue;
       seen.add(key);
     }
-    const rep = opts.canonical && siblings && siblings.length ? siblings[0] : vod;
+    const rep = opts.canonical ? seriesRepVod(siblings, vod) : vod;
     items.push(applyMergedSeriesMeta(vodItem(rep, uid), siblings));
   }
   return items;
@@ -2156,7 +2164,7 @@ async function itemsByProviderIds(values, types, uid) {
     const mapped = tmdbMap.get(Number(vodId));
     if (mapped && mapped.mediaType === 'tv' && mapped.tmdbId) {
       const siblings = siblingSeasonVods(vodId);
-      const rep = siblings && siblings.length ? siblings[0] : vod;
+      const rep = seriesRepVod(siblings, vod);
       const item = applyMergedSeriesMeta(vodItem(rep, uid), siblings);
       item.ProviderIds = { ...(item.ProviderIds || {}), Tmdb: String(mapped.tmdbId) };
       if (types.length && !types.includes(item.Type)) continue;
@@ -2276,8 +2284,9 @@ function withTmdbId(item, vod) {
 }
 function tmdbSeasonFor(vod) {
   const mapped = tmdbMap.get(Number(vod.vod_id));
-  const s = mapped && mapped.mediaType === 'tv' ? Number(mapped.season || 0) : 0;
-  return s > 0 ? s : 1;
+  /* 季号 0 是特别季（第 0 季），不再折成 1；未匹配/非 TV 仍默认 1。 */
+  if (!mapped || mapped.mediaType !== 'tv') return 1;
+  return Number(mapped.season || 0);
 }
 function seasonItem(vod, uid, series = null) {
   const id = 'czzy-season-' + vod.vod_id;
