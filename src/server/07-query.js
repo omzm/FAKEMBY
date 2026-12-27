@@ -68,11 +68,11 @@ function queryLocal({ libType, genreType, search, year, types, filters = [], uid
       args.push(...ids);
     }
   }
-  /* 画质屏蔽：已探测且等效宽度低于阈值的条目不进入播放器列表；
-     未探测（quality 里没有行）与读不到分辨率（width=0）的暂时保留。 */
+  /* 画质屏蔽：已探测且等效宽度低于阈值的条目不进入播放器列表；未探测（quality 里没有行）
+     与读不到分辨率（width=0）的暂时保留；手动放出来的（keep=1）也不屏蔽。 */
   const minW = qualityMinWidth();
   if (minW > 0) {
-    where.push('i.vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ?)');
+    where.push('i.vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ? AND keep=0)');
     args.push(minW);
   }
   const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
@@ -111,7 +111,7 @@ function queryLocal({ libType, genreType, search, year, types, filters = [], uid
 }
 function latestLocal(libType, limit) {
   const minW = qualityMinWidth();
-  const qf = minW > 0 ? ' AND vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ?)' : '';
+  const qf = minW > 0 ? ' AND vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ? AND keep=0)' : '';
   const qa = minW > 0 ? [minW] : [];
   const rows = libType
     ? db.prepare('SELECT json, first_seen_at FROM items WHERE type_id_1=?' + qf + ' ORDER BY first_seen_at DESC, vod_time_add DESC LIMIT ?').all(libType, ...qa, limit)

@@ -77,25 +77,46 @@ test('过滤谓词：只屏蔽已探测且等效宽度低于阈值的条目', ()
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE items(vod_id INTEGER PRIMARY KEY);
     CREATE TABLE quality(vod_id INTEGER PRIMARY KEY, width INTEGER NOT NULL,
-      height INTEGER NOT NULL, eff_width INTEGER NOT NULL, probed_at INTEGER NOT NULL);`);
+      height INTEGER NOT NULL, eff_width INTEGER NOT NULL, probed_at INTEGER NOT NULL, keep INTEGER NOT NULL DEFAULT 0);`);
   const insItem = db.prepare('INSERT INTO items(vod_id) VALUES(?)');
-  const insQ = db.prepare('INSERT INTO quality(vod_id,width,height,eff_width,probed_at) VALUES(?,?,?,?,?)');
-  for (let i = 1; i <= 7; i++) insItem.run(i);
-  insQ.run(1, 1920, 1080, 1920, 1); // 1080p，保留
-  insQ.run(2, 1792, 1080, 1920, 1); // 横向裁切的 1080p，保留
-  insQ.run(3, 1280, 720, 1280, 1); // 720p，屏蔽
-  insQ.run(4, 1080, 606, 1080, 1); // 低于 720p，屏蔽
-  insQ.run(6, 0, 0, 0, 1); // 探测过但读不到分辨率，保留（不凭猜测屏蔽）
-  insQ.run(7, 2560, 1440, 2560, 1); // 1440p，保留
+  const insQ = db.prepare('INSERT INTO quality(vod_id,width,height,eff_width,probed_at,keep) VALUES(?,?,?,?,?,?)');
+  for (let i = 1; i <= 8; i++) insItem.run(i);
+  insQ.run(1, 1920, 1080, 1920, 1, 0); // 1080p，保留
+  insQ.run(2, 1792, 1080, 1920, 1, 0); // 横向裁切的 1080p，保留
+  insQ.run(3, 1280, 720, 1280, 1, 0); // 720p，屏蔽
+  insQ.run(4, 1080, 606, 1080, 1, 0); // 低于 720p，屏蔽
+  insQ.run(6, 0, 0, 0, 1, 0); // 探测过但读不到分辨率，保留（不凭猜测屏蔽）
+  insQ.run(7, 2560, 1440, 2560, 1, 0); // 1440p，保留
+  insQ.run(8, 1280, 720, 1280, 1, 1); // 720p 但手动放出来，保留
   // 5 号未探测，保留
   const kept = db.prepare(`SELECT vod_id FROM items
-    WHERE vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ?)
+    WHERE vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ? AND keep=0)
     ORDER BY vod_id`).all(1920).map(r => r.vod_id);
-  assert.deepStrictEqual(kept, [1, 2, 5, 6, 7]);
+  assert.deepStrictEqual(kept, [1, 2, 5, 6, 7, 8]);
   // 阈值 0（关闭屏蔽）时全部保留
   const keptOff = db.prepare(`SELECT vod_id FROM items
-    WHERE vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ?)
+    WHERE vod_id NOT IN (SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ? AND keep=0)
     ORDER BY vod_id`).all(0).map(r => r.vod_id);
-  assert.deepStrictEqual(keptOff, [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepStrictEqual(keptOff, [1, 2, 3, 4, 5, 6, 7, 8]);
+  db.close();
+});
+
+test('手动放出来：keep=1 后不再屏蔽，统计也不再计入，探测器不会重新屏蔽', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE quality(vod_id INTEGER PRIMARY KEY, width INTEGER NOT NULL,
+    height INTEGER NOT NULL, eff_width INTEGER NOT NULL, probed_at INTEGER NOT NULL, keep INTEGER NOT NULL DEFAULT 0);`);
+  const insQ = db.prepare('INSERT INTO quality(vod_id,width,height,eff_width,probed_at) VALUES(?,?,?,?,?)');
+  insQ.run(3, 1280, 720, 1280, 1);
+  insQ.run(4, 1080, 606, 1080, 1);
+  insQ.run(1, 1920, 1080, 1920, 1);
+  ctx.db = db;
+  vm.runInContext(['qualityStats', 'qualityUnblock'].map(n => extractFn(mediaSrc, n)).join('\n'), ctx);
+  delete metaStore.quality_min_width;
+  assert.deepStrictEqual({ ...ctx.qualityStats() }, { probed: 3, blocked: 2 });
+  assert.strictEqual(ctx.qualityUnblock(3), true);
+  assert.strictEqual(ctx.qualityUnblock(999), false);
+  assert.deepStrictEqual({ ...ctx.qualityStats() }, { probed: 3, blocked: 1 });
+  assert.strictEqual(db.prepare('SELECT keep FROM quality WHERE vod_id=3').get().keep, 1);
   db.close();
 });

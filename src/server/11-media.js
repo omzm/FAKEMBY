@@ -45,14 +45,20 @@ function qualityUpsert(vodId, width, height) {
 }
 function qualityGet(vodId) {
   if (!db) return null;
-  return db.prepare('SELECT vod_id, width, height, eff_width, probed_at FROM quality WHERE vod_id=?').get(Number(vodId)) || null;
+  return db.prepare('SELECT vod_id, width, height, eff_width, probed_at, keep FROM quality WHERE vod_id=?').get(Number(vodId)) || null;
+}
+/* 手动把一条已屏蔽的放出来：keep=1 后过滤与统计都不再把它当屏蔽；行还在表里，
+   探测器跳过已探测的行，所以不会被重新屏蔽；以后某组源探到更高分辨率也会自然恢复。 */
+function qualityUnblock(vodId) {
+  if (!db || !Number.isFinite(Number(vodId))) return false;
+  return db.prepare('UPDATE quality SET keep=1 WHERE vod_id=?').run(Number(vodId)).changes > 0;
 }
 function qualityStats() {
   if (!db) return { probed: 0, blocked: 0 };
   const minW = qualityMinWidth();
   const probed = Number(db.prepare('SELECT COUNT(*) c FROM quality').get().c) || 0;
   const blocked = minW > 0
-    ? Number(db.prepare('SELECT COUNT(*) c FROM quality WHERE width > 0 AND eff_width < ?').get(minW).c) || 0
+    ? Number(db.prepare('SELECT COUNT(*) c FROM quality WHERE width > 0 AND eff_width < ? AND keep=0').get(minW).c) || 0
     : 0;
   return { probed, blocked };
 }

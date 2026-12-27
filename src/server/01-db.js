@@ -41,7 +41,7 @@ try {
        已探测但读不到分辨率（无播放地址/无分片/非 H.264），下次不再重复探测。 */
     CREATE TABLE IF NOT EXISTS quality(
       vod_id INTEGER PRIMARY KEY, width INTEGER NOT NULL, height INTEGER NOT NULL,
-      eff_width INTEGER NOT NULL, probed_at INTEGER NOT NULL);
+      eff_width INTEGER NOT NULL, probed_at INTEGER NOT NULL, keep INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS idx_quality_eff ON quality(eff_width);
     CREATE TABLE IF NOT EXISTS full_seen(
       lib_type INTEGER NOT NULL, vod_id INTEGER NOT NULL, PRIMARY KEY(lib_type, vod_id));`);
@@ -58,6 +58,9 @@ try {
   }
   const itemCols = db.prepare("PRAGMA table_info(items)").all().map(c => c.name);
   if (!itemCols.includes('score')) db.exec('ALTER TABLE items ADD COLUMN score REAL');
+  /* 1.0.15：画质手动放出来——keep=1 的条目不再屏蔽，探测器也不再重复探测（行还在表里）。 */
+  const qualityCols = db.prepare("PRAGMA table_info(quality)").all().map(c => c.name);
+  if (!qualityCols.includes('keep')) db.exec('ALTER TABLE quality ADD COLUMN keep INTEGER NOT NULL DEFAULT 0');
   if (!itemCols.includes('play_hash')) db.exec('ALTER TABLE items ADD COLUMN play_hash TEXT');
   const userCols = db.prepare("PRAGMA table_info(users)").all().map(c => c.name);
   if (!userCols.includes('legacy_revoked')) db.exec('ALTER TABLE users ADD COLUMN legacy_revoked INTEGER DEFAULT 0');

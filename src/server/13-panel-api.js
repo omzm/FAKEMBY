@@ -42,6 +42,22 @@ function searchMatchedItems(q, type, start) {
       remarks: clean(v.vod_remarks), addedAt: Number(r.at) };
   }) };
 }
+function qualityBlockedItems(start) {
+  /* 已屏蔽列表：已探测、等效宽度低于阈值、没被手动放出来的条目，按屏蔽时间倒序，每页 60 条。 */
+  if (!db) return { items: [], total: 0 };
+  const minW = qualityMinWidth();
+  if (minW <= 0) return { items: [], total: 0 };
+  const where = 'FROM items i JOIN quality q ON q.vod_id=i.vod_id WHERE q.width > 0 AND q.eff_width < ? AND q.keep=0';
+  const total = Number(db.prepare('SELECT COUNT(*) c ' + where).get(minW).c) || 0;
+  const rows = db.prepare('SELECT i.json, i.first_seen_at, q.width, q.height, q.eff_width, q.probed_at ' + where +
+    ' ORDER BY q.probed_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?').all(minW, start);
+  return { total, items: rows.map(r => {
+    const v = rowToVod(r);
+    return { vodId: Number(v.vod_id), name: clean(v.vod_name), year: Number(String(v.vod_year || '').slice(0, 4)) || 0,
+      remarks: clean(v.vod_remarks), width: Number(r.width), height: Number(r.height),
+      effWidth: Number(r.eff_width), probedAt: Number(r.probed_at) };
+  }) };
+}
 function todayItems(type, start, matched) {
   if (!db) return { items: [], total: 0, libraries: [] };
   const since = new Date(); since.setHours(0, 0, 0, 0);
@@ -242,6 +258,16 @@ async function handlePanel(req, res, path, method) {
     const body = await readBody(req);
     const w = Math.max(0, Math.min(3840, Math.floor(Number(body.width) || 0)));
     metaSet('quality_min_width', String(w));
+    return send(res, 200, { ok: true, quality: qualityStatus() });
+  }
+  if (path === '/panel/api/quality/blocked' && method === 'GET') {
+    const q = new URL(req.url, 'http://localhost').searchParams;
+    return send(res, 200, qualityBlockedItems(Math.max(0, Number(q.get('start')) || 0)));
+  }
+  if (path === '/panel/api/quality/unblock' && method === 'POST') {
+    const body = await readBody(req);
+    const ok = qualityUnblock(body.vodId);
+    if (!ok) return send(res, 404, { ErrorMessage: '没有这条屏蔽记录' });
     return send(res, 200, { ok: true, quality: qualityStatus() });
   }
   if (path === '/panel/api/tmdb/search' && method === 'GET') {
