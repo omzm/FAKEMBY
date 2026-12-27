@@ -73,6 +73,14 @@ test('季号解析：N之、裸数字、篇/部/章统一，第101季不再静�
   assert.strictEqual(t.tmdbSeasonOf('某剧第0季'), 0);
 });
 
+test('特别集/特别篇/特别节目：无显式季号时默认第 0 季（1.0.19）', () => {
+  assert.strictEqual(t.tmdbSeasonOf('谜探路德维希：2026圣诞特别集'), 0);
+  assert.strictEqual(t.tmdbSeasonOf('海贼王特别篇'), 0);
+  assert.strictEqual(t.tmdbSeasonOf('海贼王真人版特别节目'), 0);
+  assert.strictEqual(t.tmdbSeasonOf('某剧第二季特别节目'), 2, '显式第X季优先');
+  assert.strictEqual(t.tmdbSeasonOf('某剧特别篇2'), 0, '特别篇的裸数字不是季号');
+});
+
 test('base 标题：“第一部分”不被切坏，章标记剥掉', () => {
   assert.ok(t.tmdbBaseTitle('亨利六世：第一部分').includes('第一部分'), '第一部分应保留');
   assert.ok(!t.tmdbBaseTitle('亨利六世：第一部分').endsWith('分') || t.tmdbBaseTitle('亨利六世：第一部分').includes('第一部分'));
