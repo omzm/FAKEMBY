@@ -61,7 +61,11 @@ const server = http.createServer(async (req, res) => {
     if (path === '/System/Configuration' || path === '/Branding/Configuration')
       return send(res, 200, { LoginDisclaimer: '', CustomCss: '' });
     if (path === '/Users') return send(res, 200, (currentUser ? [currentUser] : listUsers()).map(userObj));
-    if (/^\/Users\/[^/]+$/.test(path)) return send(res, 200, userObj(currentUser || listUsers()[0]));
+    if (/^\/Users\/[^/]+$/.test(path)) {
+      const u = currentUser || listUsers()[0];
+      if (!u) return send(res, 404, { ErrorMessage: 'not found' });
+      return send(res, 200, userObj(u));
+    }
     if (/^\/Users\/[^/]+\/Views$/.test(path))
       return send(res, 200, queryResult(LIBRARIES.map(l => libraryItem(l, uid)), LIBRARIES.length, 0));
     if (/^\/Users\/[^/]+\/Items\/Latest$/.test(path)) {

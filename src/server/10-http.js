@@ -182,8 +182,10 @@ function panelAuthed(req) {
   const cookie = req.headers.cookie || '';
   const m = /(?:^|;\s*)fakemby_panel=([^;]+)/.exec(cookie);
   if (!m) return false;
-  const exp = Number(decodeURIComponent(m[1]).split('.')[0]);
-  return exp > Date.now() && decodeURIComponent(m[1]) === panelSessionToken(exp);
+  let raw;
+  try { raw = decodeURIComponent(m[1]); } catch { return false; }
+  const exp = Number(raw.split('.')[0]);
+  return exp > Date.now() && raw === panelSessionToken(exp);
 }
 const userObj = (u) => ({ Name: u.username, ServerId: SERVER_ID, Id: u.id, HasPassword: true,
   HasConfiguredPassword: true, HasConfiguredEasyPassword: false, EnableAutoLogin: false,

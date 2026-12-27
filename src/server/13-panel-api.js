@@ -263,7 +263,9 @@ async function handlePanel(req, res, path, method) {
   }
   if (path === '/panel/api/quality/min-width' && method === 'POST') {
     const body = await readBody(req);
-    const w = Math.max(0, Math.min(3840, Math.floor(Number(body.width) || 0)));
+    const n = Number(body.width);
+    if (!Number.isFinite(n)) return send(res, 400, { ErrorMessage: '阈值须为数字' });
+    const w = Math.max(0, Math.min(3840, Math.floor(n)));
     metaSet('quality_min_width', String(w));
     return send(res, 200, { ok: true, quality: qualityStatus() });
   }
@@ -313,7 +315,7 @@ async function handlePanel(req, res, path, method) {
            先走不落库的 tmdbAutoMatch 比对，一致才落库。 */
         const auto = await tmdbAutoMatch(vod);
         if (auto && Number(auto.tmdbId) === Number(existing.tmdbId) && auto.mediaType === existing.mediaType) {
-          const saved = await tmdbMatchVod(vod, { force: true });
+          const saved = await tmdbMatchVod(vod, { force: true, precomputed: auto });
           return send(res, 200, { ok: true, match: saved });
         }
         return send(res, 200, { ok: true, match: existing, keptManual: true });

@@ -11,8 +11,8 @@ async function handleItems(url, uid) {
   const year = q.get('Years') ? q.get('Years').split(',')[0] : '';
 
   if (ids.length) {
-    const items = await itemsByIds(ids.slice(0, 100), uid);
-    return queryResult(items, items.length, 0);
+    const items = await itemsByIds(ids.slice(start, start + 100), uid);
+    return queryResult(items, items.length, start);
   }
   let m;
   if ((m = /^czzy-season-(\d+)$/.exec(parentId)) || ((m = /^czzy-vod-(\d+)$/.exec(parentId)) && types.includes('Episode'))) {

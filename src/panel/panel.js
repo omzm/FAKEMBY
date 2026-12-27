@@ -24,7 +24,7 @@ async function api(path,opts){
 }
 function loginView(msg){
   app.innerHTML='<div class="login-wrap"><div class="login-card">'+
-    '<div class="login-brand"><span class="brand-mark">'+ICO.play+'</span><span class="brand-copy"><span class="brand-title">FAKEMBY</span><span class="brand-sub">EMBY GATEWAY</span></span></div>'+
+    '<div class="login-brand"><span class="brand-mark">'+ICO.play+'</span><span class="brand-copy"><span class="brand-title">FAKEMBY</span></span></div>'+
     '<h1>管理面板</h1><p class="login-desc">输入部署时设置的面板管理密码。它不是 Emby 播放账号密码。</p>'+
     '<form class="login-form" onsubmit="doLogin(event)"><label class="field"><span>面板管理密码</span><input id="pw" type="password" autocomplete="current-password" placeholder="输入管理密码" required autofocus></label>'+
     '<button class="btn login-btn" id="loginBtn" type="submit">进入面板</button></form>'+
@@ -36,9 +36,6 @@ async function doLogin(e){
   btn.disabled=true;btn.textContent='验证中…';
   try{await api('/panel/api/login',{method:'POST',body:JSON.stringify({password:pw.value})});await main();}
   catch(ex){loginView(ex.message||'登录失败');}
-}
-function statCard(label,value,foot,id,badge){
-  return '<div class="stat">'+(badge?'<span class="stat-badge">'+badge+'</span>':'')+'<div class="stat-label">'+label+'</div><div class="stat-value"'+(id?' id="'+id+'"':'')+'>'+value+'</div><div class="stat-foot">'+foot+'</div></div>';
 }
 function tmdbTypeLabel(type){return ({1:'电影',2:'连续剧',3:'综艺',4:'动漫'})[Number(type)]||'';}
 function tmdbCard(t){
@@ -55,8 +52,8 @@ function tmdbCard(t){
   var startLabel=running?'匹配中…':(done?'重新全量':(started?'继续全量':'开始全量'));
   var failed=Number(t.failedCount||0),retry=t.retry||{},retryRunning=!!retry.running;
   var err=full.error||inc.error||retry.error||'';
-  return '<section class="card"><div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.tmdb+'</span><div><h2>TMDB 聚合匹配</h2><p class="card-sub">为电影、连续剧、动漫、综艺写入 TMDB ID，Forward / Rex 才能按作品聚合</p></div></div><span class="tag '+tagClass+'">'+tag+'</span></div>'+
-    '<label class="tmdb-switch-row"><span class="tmdb-switch-copy"><b>开启 TMDB 聚合匹配</b><small>关闭后不再向播放器输出 Tmdb，但已保存的匹配不会删除</small></span><input id="tmdbToggle" type="checkbox" '+(enabled?'checked':'')+' onchange="toggleTmdb(this.checked)"><span class="tmdb-switch"></span></label>'+
+  return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>TMDB 聚合匹配</h2><p class="card-sub">为电影、连续剧、动漫、综艺写入 TMDB ID，Forward / Rex 才能按作品聚合</p></div></div><span class="tag '+tagClass+'">'+tag+'</span></div>'+
+    '<label class="tmdb-switch-row"><span class="tmdb-switch-copy"><b>开启 TMDB 聚合匹配</b><small>关闭后不再向播放器输出 Tmdb，但已保存的匹配不会删除</small></span><input id="tmdbToggle" type="checkbox" '+(enabled?'checked':'')+' onchange="toggleTmdb(this.checked)"></label>'+
     '<form class="setting-row" onsubmit="saveTmdbKey(event)"><label class="field"><span>TMDB API Key</span><input id="tmdbKey" type="password" autocomplete="off" placeholder="'+(keySet?'已配置，留空不修改':'填写 v3 API Key 或 v4 Read Token')+'"></label><button class="btn" id="tmdbKeyBtn" type="submit">保存 Key</button></form>'+
     '<p class="hint">Key 加密保存在本机，不回显。首次开启自动全量匹配，之后只补新增条目。</p>'+
     (!enabled?(err?'<p class="form-msg err">'+esc(err)+'</p>':'')+'</section>':
@@ -90,7 +87,7 @@ function qualityCard(q){
 async function startQualityProbe(){try{await api('/panel/api/quality/start',{method:'POST',body:JSON.stringify({})});await main();toast('画质探测已启动','ok');}catch(ex){toast(ex.message,'err');}}
 async function stopQualityProbe(){try{await api('/panel/api/quality/stop',{method:'POST'});toast('已请求停止画质探测','ok');await main();}catch(ex){toast(ex.message,'err');}}
 async function saveQualityMinWidth(e){e.preventDefault();var v=document.getElementById('qualityMinWidth');try{await api('/panel/api/quality/min-width',{method:'POST',body:JSON.stringify({width:Number(v.value)||0})});await main();toast('阈值已保存','ok');}catch(ex){toast(ex.message,'err');}}
-var qualityBlockedShown=false,qualityBlockedList=[],qualityBlockedTotal=0,qualityBlockedSeq=0,qualityBlockedAutoDone=false;
+var qualityBlockedShown=false,qualityBlockedList=[],qualityBlockedTotal=0,qualityBlockedSeq=0,qualityBlockedAutoDone=false,detailSeq=0;
 var qualityBlockedSearch='',qualityBlockedSearchTimer=null;
 function onQualityBlockedSearchInput(v){
   qualityBlockedSearch=String(v||'').trim();
@@ -256,7 +253,7 @@ function renderUpdateCard(u){
   if(u.checkedAt)ver+=' · 检查于 '+esc(when(new Date(u.checkedAt).toISOString()));
   if(u.checkError)ver+=' · <span style="color:var(--err)">检查失败：'+esc(u.checkError)+'</span>';
   var logs=(u.log||[]).slice(-30);
-  var html='<div class="card-head"><div class="card-title"><span class="card-ico">'+ICO.sync+'</span><div><h2>在线更新</h2><p class="card-sub">从 GitHub 拉取新版本</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
+  var html='<div class="card-head"><div class="card-title"><div><h2>在线更新</h2><p class="card-sub">从 GitHub 拉取新版本</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
     '<div class="upd-top"><div class="upd-ver">'+ver+'</div></div>'+
     (cls?'<div class="upd-bar '+cls+'"><i style="width:'+pct+'%"></i></div>':'')+
     '<div class="upd-status"><span class="upd-msg">'+(running?'<span class="upd-mini-spin"></span>':'')+esc(msg)+'</span><span class="upd-pct">'+(running||ok===true||ok===false?pct+'%':'')+'</span></div>'+
@@ -379,7 +376,7 @@ async function main(){
   function card(title,sub,extra,body){return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>'+title+'</h2><p class="card-sub">'+sub+'</p></div></div>'+extra+'</div>'+body+'</section>';}
   function view(id,title,body){return '<div class="view" data-view="'+id+'"><div class="head"><h1>'+title+'</h1>'+(id==='home'?'<button class="btn js-sync" type="button" onclick="runSync()" '+(running?'disabled':'')+'>'+ICO.sync+(running?'同步中…':'立即同步')+'</button>':'')+'</div>'+body+'</div>';}
   var icons={home:ICO.server,today:ICO.plus,quality:ICO.shield,tmdb:ICO.tmdb,users:ICO.users,system:ICO.sync};
-  var keep={};['nu','np','tmdbKey','todaySearchInput','qualityMinWidth','qualityBlockedSearchInput'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});
+  var keep={};['nu','np','tmdbKey','todaySearchInput','qualityMinWidth','qualityBlockedSearchInput','tmdbSearch','serverNameInput'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});
   app.innerHTML='<div class="shell"><aside class="side"><div class="brand"><span class="brand-mark">'+ICO.play+'</span>FAKEMBY</div>'+
   '<nav class="nav">'+TABS.map(function(t){return '<a href="#'+t[0]+'" data-tab="'+t[0]+'">'+icons[t[0]]+'<span>'+t[1]+'</span></a>';}).join('')+'</nav>'+
   '<div class="side-foot"><span class="conn'+(running?' warn':'')+'"><i></i>'+(running?'同步中':'运行中')+'</span><button class="icon-btn" type="button" onclick="logout()" title="退出面板">'+ICO.logout+'</button></div></aside><main>'+
@@ -512,11 +509,13 @@ async function openItemDetail(vodId){
   var body=document.getElementById('detailBody');
   body.innerHTML='<div class="empty">加载中…</div>';
   mask.hidden=false;mask.classList.remove('closing');mask.classList.add('open');
+  var seq=++detailSeq;
   try{
     var d=await api('/panel/api/item/'+Number(vodId));
+    if(seq!==detailSeq)return;
     if(mask.hidden)return;
     body.innerHTML=detailHtml(d);
-  }catch(e){if(!mask.hidden)body.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
+  }catch(e){if(seq!==detailSeq)return;if(!mask.hidden)body.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
   var c=document.getElementById('detailCloseBtn');if(c)c.focus();
 }
 function closeDetail(){
@@ -565,7 +564,7 @@ async function loadLogs(){
       return p(t.getHours())+':'+p(t.getMinutes())+':'+p(t.getSeconds())+' '+it.text;
     });
     box.textContent=lines.length?lines.join(String.fromCharCode(10)):'暂无日志';
-    box.scrollTop=box.scrollHeight;
+    if(box.scrollHeight-box.scrollTop-box.clientHeight<40)box.scrollTop=box.scrollHeight;
   }catch(e){box.textContent='日志加载失败：'+e.message;}
   clearTimeout(logTimer);
   logTimer=setTimeout(function(){if(document.hidden){logTimer=setTimeout(loadLogs,5000);}else loadLogs();},5000);
@@ -583,6 +582,7 @@ function toast(msg,type){
 }
 function openModal(opts){
   return new Promise(function(resolve){
+    if(modalResolve)closeModal(null);
     modalResolve=resolve;
     var mask=document.getElementById('modalMask');
     var field=document.getElementById('modalField');

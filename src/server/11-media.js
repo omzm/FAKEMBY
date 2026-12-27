@@ -343,8 +343,9 @@ async function probeHlsOnce(url, vodId) {
       }
     }
     let width = 0, height = 0, bandwidth = 0, codecs = '', frameRate = 0, videoRange = '';
+    let best = null;
     if (variants.length) {
-      let best = variants[0];
+      best = variants[0];
       for (const v of variants) if (Number(v.BANDWIDTH || 0) >= Number(best.BANDWIDTH || 0)) best = v;
       bandwidth = Number(best.BANDWIDTH || 0) || 0;
       const resM = /^(\d+)x(\d+)$/i.exec(String(best.RESOLUTION || ''));
@@ -366,8 +367,6 @@ async function probeHlsOnce(url, vodId) {
     if (variants.length) {
       let variantUrl = '';
       try {
-        let best = variants[0];
-        for (const v of variants) if (Number(v.BANDWIDTH || 0) >= Number(best.BANDWIDTH || 0)) best = v;
         variantUrl = new URL(best.uri, key).toString();
       } catch {}
       if (variantUrl) {

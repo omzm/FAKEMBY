@@ -51,6 +51,18 @@ function recordPlayReport(uid, body, kind) {
   return true;
 }
 
+/* 按窗口解析条目：窗口里解析失败的 id 不占名额，往后补位再截断，
+   否则继续观看/历史页会在有失效条目时少返回。 */
+async function resolveWindow(entries, start, limit, uid) {
+  const want = Math.max(0, start) + Math.max(1, limit);
+  const items = [];
+  for (let i = 0; i < entries.length && items.length < want; i += 50) {
+    const got = await itemsByIds(entries.slice(i, i + 50).map(e => e.id), uid);
+    items.push(...got);
+  }
+  return { items: items.slice(Math.max(0, start), want), total: entries.length };
+}
+
 async function resumeEntries(uid, start, limit) {
   const prefix = (uid || 'legacy') + '|';
   const episodes = new Map(); // vodId -> { id, at }
@@ -77,9 +89,7 @@ async function resumeEntries(uid, start, limit) {
   const bySeries = [...episodes.entries()].map(([vodId, v]) => ({ id: v.id, at: v.at, vodId }));
   const seriesOnly = series.filter(s => !episodes.has(s.vodId));
   const merged = [...movies, ...bySeries, ...seriesOnly].sort((a, b) => b.at - a.at);
-  const picked = merged.slice(0, Math.max(0, start) + Math.max(1, limit));
-  const items = await itemsByIds(picked.map(e => e.id), uid);
-  return { items: items.slice(Math.max(0, start), Math.max(0, start) + Math.max(1, limit)), total: merged.length };
+  return resolveWindow(merged, start, limit, uid);
 }
 
 /* Rex / Forward 聚合时按外部 ID 反查：AnyProviderIdEquals=tmdb.300451,imdb.tt46080257
@@ -201,8 +211,7 @@ async function historyItems(uid, wantEpisodes, wantMovies, start, limit) {
     }
   }
   picked.sort((a, b) => b.at - a.at);
-  const items = await itemsByIds(picked.slice(0, Math.max(0, start) + Math.max(1, limit)).map(e => e.id), uid);
-  return { items: items.slice(Math.max(0, start), Math.max(0, start) + Math.max(1, limit)), total: picked.length };
+  return resolveWindow(picked, start, limit, uid);
 }
 
 async function nextUpItems(uid, limit) {
@@ -251,7 +260,7 @@ function baseItem(vod) {
     Name: clean(vod.vod_name), OriginalTitle: clean(vod.vod_sub) || undefined,
     ServerId: SERVER_ID, Overview: clean(vod.vod_content || vod.vod_blurb) || undefined,
     ProductionYear: year,
-    PremiereDate: /^\d{4}-\d{2}-\d{2}/.test(vod.vod_pubdate || '') ? vod.vod_pubdate + 'T00:00:00.0000000Z' : undefined,
+    PremiereDate: /^\d{4}-\d{2}-\d{2}/.test(vod.vod_pubdate || '') ? String(vod.vod_pubdate).slice(0, 10) + 'T00:00:00.0000000Z' : undefined,
     // DateCreated = when it entered our library (first_seen), like Emby入库时间
     DateCreated: vod._first_seen_at ? new Date(vod._first_seen_at).toISOString()
       : (vod.vod_time ? String(vod.vod_time).replace(' ', 'T') + '.0000000Z' : undefined),

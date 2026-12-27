@@ -410,9 +410,16 @@ async function tmdbSearchCandidates(vod, type) {
     }
     collect(data, base);
     /* 首路查询结果满 20 且总数更多时翻第 2 页（正确条目可能在第 2 页，
-       如“追击”362997 在第 2 页第 18 位）。 */
+       如“追击”362997 在第 2 页第 18 位）。第 2 页也进缓存，同一标题反复匹配不再重拉。 */
     if (first && data.total_results > 20 && (data.results || []).length >= 20) {
-      const data2 = await tmdbGet(endpoint, { query, language: 'zh-CN', include_adult: 'false', page: 2 });
+      const cacheKey2 = cacheKey + '|p2';
+      let data2;
+      if (tmdbSearchCache.has(cacheKey2)) data2 = tmdbSearchCache.get(cacheKey2);
+      else {
+        data2 = await tmdbGet(endpoint, { query, language: 'zh-CN', include_adult: 'false', page: 2 });
+        if (tmdbSearchCache.size > 300) tmdbSearchCache.clear();
+        tmdbSearchCache.set(cacheKey2, data2);
+      }
       collect(data2, base);
     }
   };
@@ -617,7 +624,7 @@ async function tmdbMatchVod(vod, opts = {}) {
   const job = (async () => {
     const match = opts.manualId
       ? await tmdbManualMatch(vod, opts.manualId, opts.manualType, opts.season)
-      : await tmdbAutoMatch(vod);
+      : (opts.precomputed || await tmdbAutoMatch(vod));
     if (!match) { if (!opts.manualId) tmdbMarkFailed(id, '未匹配到可靠的 TMDB 条目'); return null; }
     tmdbClearFailed(id);
     return saveTmdbMatch(vod, match, opts.manualId ? 'manual' : 'auto');
@@ -724,6 +731,8 @@ async function runTmdbIncremental() {
       for (const row of rows) {
         if (!TMDB_ENABLED || tmdbInc.stopRequested) break;
         const vod = rowToVod(row);
+        /* 已匹配的行不调 TMDB：全量 1.0.10 已修成只对调了 API 的行 sleep，增量这里照抄 */
+        const didApi = !tmdbMap.has(Number(row.vod_id));
         try {
           if (tmdbMap.has(Number(row.vod_id))) { tmdbInc.processed++; tmdbClearFailed(row.vod_id); }
           else if (await tmdbMatchVod(vod)) { tmdbInc.matched++; tmdbInc.processed++; tmdbClearFailed(row.vod_id); }
@@ -736,7 +745,7 @@ async function runTmdbIncremental() {
         }
         cursor = { firstSeen: Number(row.first_seen_at) || 0, vodId: Number(row.vod_id) };
         setTmdbIncCursor(cursor);
-        await tmdbSleep(TMDB_DELAY_MS);
+        if (didApi) await tmdbSleep(TMDB_DELAY_MS);
       }
     }
     console.log('[tmdb] incremental done: processed=' + tmdbInc.processed + ' matched=' + tmdbInc.matched + ' failed=' + tmdbInc.failed);
