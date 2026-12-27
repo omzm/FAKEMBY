@@ -9,6 +9,7 @@ var ICO={
  users:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
  plus:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
   tmdb:'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8M12 8v8"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2"/></svg>',
+ shield:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
  logout:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M21 19V5a2 2 0 0 0-2-2h-6"/></svg>'
 };
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -74,8 +75,8 @@ function tmdbCard(t){
 function qualityCard(q){
   q=q||{};var running=!!q.running,done=!!q.done,started=!!q.started;
   var minW=Number(q.minWidth||1920);
-  var tag=running?'探测中':(done?'已探完':'未开始');
-  var tagCls=running?'warn':(done?'ok':'');
+  var tag=running?'探测中':(done?'已探完':(started?'已中断':'未开始'));
+  var tagCls=running?'warn':(done?'ok':(started?'warn':''));
   var detail=running?('已处理 '+fmt(q.processed||0)+(q.current?' · 正在：'+esc(q.current):'')):(done?'全库已探测一遍':(started?'上次中断，下次继续':'从新入库倒序开始'));
   return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>画质屏蔽</h2><p class="card-sub">探测真实分辨率，等效宽度低于阈值的条目不进入播放器列表（宽银幕片按高度折算，不误杀）</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
   '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已探测 <b>'+fmt(q.probed||0)+'</b> 条 · 已屏蔽 <b>'+fmt(q.blocked||0)+'</b> 条</span><span>阈值 '+fmt(minW)+'px</span></div></div>'+
@@ -87,16 +88,35 @@ function qualityCard(q){
 async function startQualityProbe(){try{await api('/panel/api/quality/start',{method:'POST',body:JSON.stringify({})});await main();toast('画质探测已启动','ok');}catch(ex){toast(ex.message,'err');}}
 async function stopQualityProbe(){try{await api('/panel/api/quality/stop',{method:'POST'});toast('已请求停止画质探测','ok');await main();}catch(ex){toast(ex.message,'err');}}
 async function saveQualityMinWidth(e){e.preventDefault();var v=document.getElementById('qualityMinWidth');try{await api('/panel/api/quality/min-width',{method:'POST',body:JSON.stringify({width:Number(v.value)||0})});await main();toast('阈值已保存','ok');}catch(ex){toast(ex.message,'err');}}
-var qualityBlockedShown=false,qualityBlockedList=[],qualityBlockedTotal=0,qualityBlockedSeq=0;
+var qualityBlockedShown=false,qualityBlockedList=[],qualityBlockedTotal=0,qualityBlockedSeq=0,qualityBlockedAutoDone=false;
+var qualityBlockedSearch='',qualityBlockedSearchTimer=null;
+function onQualityBlockedSearchInput(v){
+  qualityBlockedSearch=String(v||'').trim();
+  clearTimeout(qualityBlockedSearchTimer);
+  if(!qualityBlockedSearch){loadQualityBlocked(false);return;}
+  qualityBlockedSearchTimer=setTimeout(function(){loadQualityBlocked(false);},300);
+}
+function clearQualityBlockedSearch(){
+  qualityBlockedSearch='';var inp=document.getElementById('qualityBlockedSearchInput');if(inp)inp.value='';
+  loadQualityBlocked(false);
+}
 function toggleQualityBlocked(){
   qualityBlockedShown=!qualityBlockedShown;
   if(qualityBlockedShown)loadQualityBlocked(false);else renderQualityBlocked();
+  syncQualityToggleBtn();
+}
+/* 卡片在 main() 里才重渲染，点“查看/收起”与自动展开之间按钮文案会滞后，单独同步一次。 */
+function syncQualityToggleBtn(){
+  var b=document.querySelector('[onclick="toggleQualityBlocked()"]');
+  if(!b)return;
+  var n=(state&&state.quality)?Number(state.quality.blocked||0):0;
+  b.textContent=(qualityBlockedShown?'收起已屏蔽':'查看已屏蔽')+'（'+fmt(n)+'）';
 }
 async function loadQualityBlocked(more){
   var box=document.getElementById('qualityBlockedBox');if(!box)return;
   var seq=++qualityBlockedSeq;
   try{
-    var d=await api('/panel/api/quality/blocked?start='+(more?qualityBlockedList.length:0));
+    var d=await api('/panel/api/quality/blocked?start='+(more?qualityBlockedList.length:0)+(qualityBlockedSearch?'&q='+encodeURIComponent(qualityBlockedSearch):''));
     if(seq!==qualityBlockedSeq)return;
     qualityBlockedList=more?qualityBlockedList.concat(d.items):d.items;
     qualityBlockedTotal=d.total;
@@ -111,15 +131,17 @@ function renderQualityBlocked(){
     var meta=(it.year?it.year+' · ':'')+it.width+'×'+it.height+'（等效 '+it.effWidth+'）'+(it.remarks?' · '+esc(it.remarks):'')+' · '+(t.getMonth()+1)+'月'+t.getDate()+'日 '+p(t.getHours())+':'+p(t.getMinutes())+' 屏蔽';
     return '<div class="tmdb-result"><div class="tmdb-result-main"><div class="tmdb-result-name"><a href="javascript:void(0)" onclick="openItemDetail('+Number(it.vodId)+')">'+esc(it.name)+'</a></div><div class="tmdb-result-meta">'+meta+'</div></div><div class="tmdb-result-actions"><button class="ghost sm" type="button" onclick="unblockQuality('+Number(it.vodId)+',this)">放出来</button></div></div>';
   }).join('');
-  box.innerHTML='<div class="quality-blocked">'+(rows||'<div class="empty">没有被屏蔽的条目</div>')+(qualityBlockedList.length<qualityBlockedTotal?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadQualityBlocked(true)">加载更多</button></div>':'')+'</div>';
+  box.innerHTML=(qualityBlockedSearch?'<p class="hint">搜索「'+esc(qualityBlockedSearch)+'」找到 '+fmt(qualityBlockedTotal)+' 条 · <a href="javascript:void(0)" onclick="clearQualityBlockedSearch()">清除搜索</a></p>':'')+'<div class="quality-blocked">'+(rows||'<div class="empty">'+(qualityBlockedSearch?'没有找到已屏蔽的「'+esc(qualityBlockedSearch)+'」':'没有被屏蔽的条目')+'</div>')+(qualityBlockedList.length<qualityBlockedTotal?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadQualityBlocked(true)">加载更多</button></div>':'')+'</div>';
 }
 async function unblockQuality(vodId,btn){
   if(btn)btn.disabled=true;
   try{
-    await api('/panel/api/quality/unblock',{method:'POST',body:JSON.stringify({vodId:Number(vodId)})});
+    var d=await api('/panel/api/quality/unblock',{method:'POST',body:JSON.stringify({vodId:Number(vodId)})});
+    if(d&&d.quality&&state)state.quality=d.quality;
     qualityBlockedList=qualityBlockedList.filter(function(it){return Number(it.vodId)!==Number(vodId);});
     qualityBlockedTotal=Math.max(0,qualityBlockedTotal-1);
     renderQualityBlocked();
+    syncQualityToggleBtn();
     toast('已放出来，播放器列表里会重新出现','ok');
   }catch(e){if(btn)btn.disabled=false;toast(e.message,'err');}
 }
@@ -353,8 +375,8 @@ async function main(){
   var addr=location.origin;
   function card(title,sub,extra,body){return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>'+title+'</h2><p class="card-sub">'+sub+'</p></div></div>'+extra+'</div>'+body+'</section>';}
   function view(id,title,body){return '<div class="view" data-view="'+id+'"><div class="head"><h1>'+title+'</h1>'+(id==='home'?'<button class="btn js-sync" type="button" onclick="runSync()" '+(running?'disabled':'')+'>'+ICO.sync+(running?'同步中…':'立即同步')+'</button>':'')+'</div>'+body+'</div>';}
-  var icons={home:ICO.server,today:ICO.plus,tmdb:ICO.tmdb,users:ICO.users,system:ICO.sync};
-  var keep={};['nu','np','tmdbKey','todaySearchInput'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});
+  var icons={home:ICO.server,today:ICO.plus,quality:ICO.shield,tmdb:ICO.tmdb,users:ICO.users,system:ICO.sync};
+  var keep={};['nu','np','tmdbKey','todaySearchInput','qualityMinWidth','qualityBlockedSearchInput'].forEach(function(id){var el=document.getElementById(id);if(el&&el.value)keep[id]=el.value;});
   app.innerHTML='<div class="shell"><aside class="side"><div class="brand"><span class="brand-mark">'+ICO.play+'</span>FAKEMBY</div>'+
   '<nav class="nav">'+TABS.map(function(t){return '<a href="#'+t[0]+'" data-tab="'+t[0]+'">'+icons[t[0]]+'<span>'+t[1]+'</span></a>';}).join('')+'</nav>'+
   '<div class="side-foot"><span class="conn'+(running?' warn':'')+'"><i></i>'+(running?'同步中':'运行中')+'</span><button class="icon-btn" type="button" onclick="logout()" title="退出面板">'+ICO.logout+'</button></div></aside><main>'+
@@ -362,9 +384,9 @@ async function main(){
     '<div class="nums"><div><span>条目总数</span><b>'+total+'</b></div><div><span>今日新增</span><b>'+fmt(today.added)+'</b></div><div><span>今日更新</span><b>'+fmt(today.updated)+'</b></div></div>'+
     '<section class="card addr"><div><span class="card-sub">播放器里添加的服务器地址</span><code>'+esc(addr)+'</code></div><button class="ghost" type="button" onclick="copyAddr()">复制</button></section>'+
     card('媒体库','上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量','<span class="tag '+syncCls+'">'+syncTag+'</span>',
-      '<div class="lib-list"><div class="lib-row lib-head"><span>名称</span><span class="lib-count">条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>')+
-    qualityCard(st.quality)+'<div id="qualityBlockedBox"></div>')+
+      '<div class="lib-list"><div class="lib-row lib-head"><span>名称</span><span class="lib-count">条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>'))+
   view('today',todayTitle(),'<div class="today-search"><input id="todaySearchInput" type="search" enterkeyhint="search" autocomplete="off" placeholder="搜索本地已匹配的影视…" value="'+esc(todaySearch)+'" oninput="onTodaySearchInput(this.value)"></div><div id="todayBox"><div class="empty">加载中…</div></div><button class="ball" id="todayBall" type="button" onclick="switchToday()" title="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'" aria-label="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'">'+ICO.sync+'<span>'+(todayMatched?'入库':'匹配')+'</span></button>')+
+  view('quality','画质',qualityCard(st.quality)+'<div class="quality-search"><input id="qualityBlockedSearchInput" type="search" enterkeyhint="search" autocomplete="off" placeholder="搜索已屏蔽的影视…" value="'+esc(qualityBlockedSearch)+'" oninput="onQualityBlockedSearchInput(this.value)"></div><div id="qualityBlockedBox"></div>')+
   view('tmdb','匹配',tmdbCard(st.tmdb))+
   view('users','账号',
     card('播放账号','在播放器里用这些账号登录','<span class="tag">'+(st.users||[]).length+' 个</span>',users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有账号</div>')+
@@ -511,14 +533,20 @@ document.addEventListener('keydown',function(e){
     e.preventDefault();openItemDetail(Number(e.target.dataset.vod));
   }
 });
-var TABS=[['home','概览'],['today','今日入库'],['tmdb','匹配'],['users','账号'],['system','系统']];
+var TABS=[['home','概览'],['today','今日入库'],['quality','画质'],['tmdb','匹配'],['users','账号'],['system','系统']];
 function showTab(){
   var cur=location.hash.slice(1);if(!TABS.some(function(t){return t[0]===cur;}))cur='home';
   document.querySelectorAll('[data-view]').forEach(function(v){v.classList.toggle('on',v.dataset.view===cur);});
   document.querySelectorAll('[data-tab]').forEach(function(a){a.classList.toggle('on',a.dataset.tab===cur);});
   var box=document.getElementById('todayBox');
   if(cur==='today'&&box&&!box.dataset.loaded){box.dataset.loaded='1';loadTodayOrSearch();}
-  if(cur==='home'&&qualityBlockedShown){var qb=document.getElementById('qualityBlockedBox');if(qb)renderQualityBlocked();}
+  if(cur==='quality'){
+    var qb=document.getElementById('qualityBlockedBox');
+    if(qb){
+      if(!qualityBlockedShown&&!qualityBlockedAutoDone){qualityBlockedAutoDone=true;qualityBlockedShown=true;loadQualityBlocked(false);syncQualityToggleBtn();}
+      else if(qualityBlockedShown)renderQualityBlocked();
+    }
+  }
 }
 window.addEventListener('hashchange',function(){var b=document.getElementById('todayBox');if(b)delete b.dataset.loaded;showTab();window.scrollTo(0,0);});
 function refreshWhenIdle(){

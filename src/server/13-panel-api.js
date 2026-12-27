@@ -42,15 +42,22 @@ function searchMatchedItems(q, type, start) {
       remarks: clean(v.vod_remarks), addedAt: Number(r.at) };
   }) };
 }
-function qualityBlockedItems(start) {
-  /* 已屏蔽列表：已探测、等效宽度低于阈值、没被手动放出来的条目，按屏蔽时间倒序，每页 60 条。 */
+function qualityBlockedItems(query, start) {
+  /* 已屏蔽列表：已探测、等效宽度低于阈值、没被手动放出来的条目，按屏蔽时间倒序，每页 60 条。
+     带 query 时搜源站标题与原始 JSON（拼音/副标题在 JSON 里，如 daxiongxiaoyizi），标题命中排前面。 */
   if (!db) return { items: [], total: 0 };
   const minW = qualityMinWidth();
   if (minW <= 0) return { items: [], total: 0 };
-  const where = 'FROM items i JOIN quality q ON q.vod_id=i.vod_id WHERE q.width > 0 AND q.eff_width < ? AND q.keep=0';
-  const total = Number(db.prepare('SELECT COUNT(*) c ' + where).get(minW).c) || 0;
+  const q = String(query || '').trim();
+  const needle = '%' + q.replace(/[%_\\]/g, '\\$&') + '%';
+  const cond = q ? " AND (i.name LIKE ? ESCAPE '\\' OR i.json LIKE ? ESCAPE '\\')" : '';
+  const where = 'FROM items i JOIN quality q ON q.vod_id=i.vod_id WHERE q.width > 0 AND q.eff_width < ? AND q.keep=0' + cond;
+  const wargs = q ? [minW, needle, needle] : [minW];
+  const total = Number(db.prepare('SELECT COUNT(*) c ' + where).get(...wargs).c) || 0;
   const rows = db.prepare('SELECT i.json, i.first_seen_at, q.width, q.height, q.eff_width, q.probed_at ' + where +
-    ' ORDER BY q.probed_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?').all(minW, start);
+    (q ? " ORDER BY (i.name LIKE ? ESCAPE '\\') DESC, q.probed_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?"
+       : ' ORDER BY q.probed_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?'))
+    .all(...wargs, ...(q ? [needle] : []), start);
   return { total, items: rows.map(r => {
     const v = rowToVod(r);
     return { vodId: Number(v.vod_id), name: clean(v.vod_name), year: Number(String(v.vod_year || '').slice(0, 4)) || 0,
@@ -262,7 +269,7 @@ async function handlePanel(req, res, path, method) {
   }
   if (path === '/panel/api/quality/blocked' && method === 'GET') {
     const q = new URL(req.url, 'http://localhost').searchParams;
-    return send(res, 200, qualityBlockedItems(Math.max(0, Number(q.get('start')) || 0)));
+    return send(res, 200, qualityBlockedItems(String(q.get('q') || '').trim(), Math.max(0, Number(q.get('start')) || 0)));
   }
   if (path === '/panel/api/quality/unblock' && method === 'POST') {
     const body = await readBody(req);
