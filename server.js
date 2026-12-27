@@ -922,6 +922,59 @@ function tmdbIsStubDetails(d) {
   if (tmdbYearOf(seasons[0].air_date) > 0) return false;
   return true;
 }
+/* ---------------- 日期集号映射（1.0.12） ----------------
+   综艺集标签常是播出日期（20261226 / 第20261226期 / 20261226第3期中），
+   episodesOf 只能给顺序号，与 TMDB 集号对不上、Rex 聚合就乱。
+   这里按播出日期查 TMDB 该季的集列表，唯一对应时取 TMDB 集号；
+   同一天多集、季不存在、标签是花絮类时一律不映射（保持顺序号）。 */
+const TMDB_AIRDATE_TTL_MS = 6 * 3600 * 1000; // 季集列表缓存 6 小时（在播综艺每天有新集）
+const TMDB_AIRDATE_CACHE_MAX = 200;
+const tmdbAirdateCache = new Map(); // `${tvId}:${season}` -> { at, map }
+const TMDB_AIRDATE_EXTRA_RE = /发布会|抢鲜|速看版|预告|花絮|番外|特辑|先导片|加更|采访|幕后|彩排/;
+function tmdbDateOfLabel(label) {
+  /* 集标签里的播出日期 → 'YYYY-MM-DD'；花絮类标签（发布会/抢鲜/速看版…）不是正片，
+     返回 null；非法日期（2 月 30 日、13 月）也返回 null。 */
+  const raw = String(label || '');
+  if (!raw || TMDB_AIRDATE_EXTRA_RE.test(raw)) return null;
+  const m = /(19|20)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])/.exec(raw);
+  if (!m) return null;
+  const y = Number(m[1] + m[2]), mo = Number(m[3]), d = Number(m[4]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return y + '-' + m[3] + '-' + m[4];
+}
+function tmdbAirMapOfSeason(sea) {
+  /* 季详情 → 播出日期 → 集号表；同一天多集时该日期记 null（定不了唯一集号），
+     无播出日期的集跳过。纯函数，供单测与 tmdbSeasonAirMap 共用。 */
+  const map = new Map();
+  const eps = (sea && sea.episodes) || [];
+  const counts = new Map();
+  for (const ep of eps) if (ep && ep.air_date) counts.set(ep.air_date, (counts.get(ep.air_date) || 0) + 1);
+  for (const ep of eps) {
+    if (!ep || !ep.air_date) continue;
+    map.set(ep.air_date, counts.get(ep.air_date) === 1 ? Number(ep.episode_number) : null);
+  }
+  return map;
+}
+async function tmdbSeasonAirMap(tvId, season) {
+  const key = tvId + ':' + season;
+  const hit = tmdbAirdateCache.get(key);
+  if (hit && Date.now() - hit.at < TMDB_AIRDATE_TTL_MS) return hit.map;
+  let map = new Map();
+  try {
+    const sea = await tmdbGet('/tv/' + tvId + '/season/' + season, { language: 'zh-CN' });
+    map = tmdbAirMapOfSeason(sea);
+  } catch (e) { if (e.status !== 404) throw e; }
+  if (tmdbAirdateCache.size > TMDB_AIRDATE_CACHE_MAX) tmdbAirdateCache.clear();
+  tmdbAirdateCache.set(key, { at: Date.now(), map });
+  return map;
+}
+async function tmdbEpisodeByAirDate(tvId, season, date) {
+  if (!tvId || !season || !/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return null;
+  const map = await tmdbSeasonAirMap(tvId, season);
+  const n = map.get(date);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
 function tmdbSeriesTitle(value) {
   const v = String(value || '');
   /* 连续剧“剧名第X季/部/篇/期/章：副标题”：副标题会污染搜索词，TMDB 搜不到。
@@ -2138,7 +2191,7 @@ async function nextUpItems(uid, limit) {
     const batch = await mapLimit(queue.slice(i, i + 4), 4, async ([vodId, info]) => {
       try {
         const vod = await vodDetailById(vodId, false, LIST_CACHE_MIN);
-        const eps = episodesOf(vod);
+        const eps = await episodesWithAirNumbers(vod);
         const nextEp = eps[Math.max(info.playedIndex + 1, info.resumeIndex)];
         return nextEp ? episodeItem(vod, nextEp, uid, seriesInfoForVod(vod)) : null;
       } catch { return null; }
@@ -2211,6 +2264,25 @@ function seasonItem(vod, uid, series = null) {
   return withTmdbId({ ...baseItem(vod), Id: id, Name: '第 ' + season + ' 季', Type: 'Season', MediaType: 'Video', IsFolder: true,
     IndexNumber: season, ParentId: seriesId, SeriesId: seriesId,
     SeriesName: seriesName, ChildCount: epCount(vod), UserData: ud(id, uid) }, vod);
+}
+async function episodesWithAirNumbers(vod) {
+  /* 综艺日期标签 → TMDB 集号：标签带播出日期、且该季播出日期唯一对应一集时，
+     用 TMDB 集号覆盖顺序号；其余保持原样；任何一步失败都静默回落到原列表。
+     集的 Id 仍按播放列表顺序编（czzy-ep-{vodId}-{index}），只改 Rex 看到的集号，
+     不影响播放与“下一集”（那两处都按 index 取）。 */
+  const eps = episodesOf(vod);
+  try {
+    const mapped = tmdbMap.get(Number(vod.vod_id));
+    if (!mapped || mapped.mediaType !== 'tv' || !mapped.tmdbId) return eps;
+    if (!eps.some(ep => tmdbDateOfLabel(ep.label))) return eps;
+    const map = await tmdbSeasonAirMap(Number(mapped.tmdbId), tmdbSeasonFor(vod));
+    return eps.map(ep => {
+      const date = tmdbDateOfLabel(ep.label);
+      if (!date) return ep;
+      const n = map.get(date);
+      return Number.isFinite(n) && n > 0 ? { ...ep, number: n } : ep;
+    });
+  } catch { return eps; }
 }
 function episodeItem(vod, ep, uid, series = null) {
   const id = 'czzy-ep-' + vod.vod_id + '-' + ep.index;
@@ -2461,7 +2533,7 @@ async function resolvePlayable(id, force = false, uid) {
   let m = /^czzy-ep-(\d+)-(\d+)$/.exec(id);
   if (m) {
     const vod = await (force ? vodDetailForPlay(m[1]) : vodDetailById(m[1]));
-    const ep = episodesOf(vod)[Number(m[2])];
+    const ep = (await episodesWithAirNumbers(vod))[Number(m[2])];
     if (!ep) throw Object.assign(new Error('episode not found'), { status: 404 });
     return { vod, ep, item: episodeItem(vod, ep, uid, seriesInfoForVod(vod)) };
   }
@@ -2921,7 +2993,7 @@ async function handleItems(url, uid) {
   if ((m = /^czzy-season-(\d+)$/.exec(parentId)) || ((m = /^czzy-vod-(\d+)$/.exec(parentId)) && types.includes('Episode'))) {
     const vod = await vodDetailById(m[1]);
     const series = seriesInfoForVod(vod);
-    const eps = episodesOf(vod).map(ep => episodeItem(vod, ep, uid, series));
+    const eps = (await episodesWithAirNumbers(vod)).map(ep => episodeItem(vod, ep, uid, series));
     return queryResult(eps.slice(start, start + limit), eps.length, start);
   }
   if ((m = /^czzy-vod-(\d+)$/.exec(parentId))) {
@@ -2995,7 +3067,7 @@ async function itemById(id, uid, maxAgeMin) {
   }
   if ((m = /^czzy-ep-(\d+)-(\d+)$/.exec(id))) {
     const vod = await vodDetailById(m[1], false, maxAgeMin);
-    const ep = episodesOf(vod)[Number(m[2])];
+    const ep = (await episodesWithAirNumbers(vod))[Number(m[2])];
     if (!ep) throw Object.assign(new Error('not found'), { status: 404 });
     return episodeItem(vod, ep, uid, seriesInfoForVod(vod));
   }
@@ -3406,7 +3478,7 @@ const server = http.createServer(async (req, res) => {
       const seasonId = /^czzy-season-(\d+)$/.exec(url.searchParams.get('SeasonId') || '');
       const vod = await vodDetailById(seasonId ? seasonId[1] : vodId[1]);
       const series = seriesInfoForVod(vod);
-      const eps = episodesOf(vod).map(ep => episodeItem(vod, ep, uid, series));
+      const eps = (await episodesWithAirNumbers(vod)).map(ep => episodeItem(vod, ep, uid, series));
       const start = Number(url.searchParams.get('StartIndex') || 0);
       const limit = Number(url.searchParams.get('Limit') || eps.length);
       return send(res, 200, queryResult(eps.slice(start, start + limit), eps.length, start));

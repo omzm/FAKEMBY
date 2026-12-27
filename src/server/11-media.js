@@ -2,7 +2,7 @@ async function resolvePlayable(id, force = false, uid) {
   let m = /^czzy-ep-(\d+)-(\d+)$/.exec(id);
   if (m) {
     const vod = await (force ? vodDetailForPlay(m[1]) : vodDetailById(m[1]));
-    const ep = episodesOf(vod)[Number(m[2])];
+    const ep = (await episodesWithAirNumbers(vod))[Number(m[2])];
     if (!ep) throw Object.assign(new Error('episode not found'), { status: 404 });
     return { vod, ep, item: episodeItem(vod, ep, uid, seriesInfoForVod(vod)) };
   }

@@ -262,6 +262,59 @@ function tmdbIsStubDetails(d) {
   if (tmdbYearOf(seasons[0].air_date) > 0) return false;
   return true;
 }
+/* ---------------- 日期集号映射（1.0.12） ----------------
+   综艺集标签常是播出日期（20261226 / 第20261226期 / 20261226第3期中），
+   episodesOf 只能给顺序号，与 TMDB 集号对不上、Rex 聚合就乱。
+   这里按播出日期查 TMDB 该季的集列表，唯一对应时取 TMDB 集号；
+   同一天多集、季不存在、标签是花絮类时一律不映射（保持顺序号）。 */
+const TMDB_AIRDATE_TTL_MS = 6 * 3600 * 1000; // 季集列表缓存 6 小时（在播综艺每天有新集）
+const TMDB_AIRDATE_CACHE_MAX = 200;
+const tmdbAirdateCache = new Map(); // `${tvId}:${season}` -> { at, map }
+const TMDB_AIRDATE_EXTRA_RE = /发布会|抢鲜|速看版|预告|花絮|番外|特辑|先导片|加更|采访|幕后|彩排/;
+function tmdbDateOfLabel(label) {
+  /* 集标签里的播出日期 → 'YYYY-MM-DD'；花絮类标签（发布会/抢鲜/速看版…）不是正片，
+     返回 null；非法日期（2 月 30 日、13 月）也返回 null。 */
+  const raw = String(label || '');
+  if (!raw || TMDB_AIRDATE_EXTRA_RE.test(raw)) return null;
+  const m = /(19|20)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])/.exec(raw);
+  if (!m) return null;
+  const y = Number(m[1] + m[2]), mo = Number(m[3]), d = Number(m[4]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return y + '-' + m[3] + '-' + m[4];
+}
+function tmdbAirMapOfSeason(sea) {
+  /* 季详情 → 播出日期 → 集号表；同一天多集时该日期记 null（定不了唯一集号），
+     无播出日期的集跳过。纯函数，供单测与 tmdbSeasonAirMap 共用。 */
+  const map = new Map();
+  const eps = (sea && sea.episodes) || [];
+  const counts = new Map();
+  for (const ep of eps) if (ep && ep.air_date) counts.set(ep.air_date, (counts.get(ep.air_date) || 0) + 1);
+  for (const ep of eps) {
+    if (!ep || !ep.air_date) continue;
+    map.set(ep.air_date, counts.get(ep.air_date) === 1 ? Number(ep.episode_number) : null);
+  }
+  return map;
+}
+async function tmdbSeasonAirMap(tvId, season) {
+  const key = tvId + ':' + season;
+  const hit = tmdbAirdateCache.get(key);
+  if (hit && Date.now() - hit.at < TMDB_AIRDATE_TTL_MS) return hit.map;
+  let map = new Map();
+  try {
+    const sea = await tmdbGet('/tv/' + tvId + '/season/' + season, { language: 'zh-CN' });
+    map = tmdbAirMapOfSeason(sea);
+  } catch (e) { if (e.status !== 404) throw e; }
+  if (tmdbAirdateCache.size > TMDB_AIRDATE_CACHE_MAX) tmdbAirdateCache.clear();
+  tmdbAirdateCache.set(key, { at: Date.now(), map });
+  return map;
+}
+async function tmdbEpisodeByAirDate(tvId, season, date) {
+  if (!tvId || !season || !/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return null;
+  const map = await tmdbSeasonAirMap(tvId, season);
+  const n = map.get(date);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
 function tmdbSeriesTitle(value) {
   const v = String(value || '');
   /* 连续剧“剧名第X季/部/篇/期/章：副标题”：副标题会污染搜索词，TMDB 搜不到。

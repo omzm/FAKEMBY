@@ -110,7 +110,7 @@ const server = http.createServer(async (req, res) => {
       const seasonId = /^czzy-season-(\d+)$/.exec(url.searchParams.get('SeasonId') || '');
       const vod = await vodDetailById(seasonId ? seasonId[1] : vodId[1]);
       const series = seriesInfoForVod(vod);
-      const eps = episodesOf(vod).map(ep => episodeItem(vod, ep, uid, series));
+      const eps = (await episodesWithAirNumbers(vod)).map(ep => episodeItem(vod, ep, uid, series));
       const start = Number(url.searchParams.get('StartIndex') || 0);
       const limit = Number(url.searchParams.get('Limit') || eps.length);
       return send(res, 200, queryResult(eps.slice(start, start + limit), eps.length, start));

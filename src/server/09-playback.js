@@ -226,7 +226,7 @@ async function nextUpItems(uid, limit) {
     const batch = await mapLimit(queue.slice(i, i + 4), 4, async ([vodId, info]) => {
       try {
         const vod = await vodDetailById(vodId, false, LIST_CACHE_MIN);
-        const eps = episodesOf(vod);
+        const eps = await episodesWithAirNumbers(vod);
         const nextEp = eps[Math.max(info.playedIndex + 1, info.resumeIndex)];
         return nextEp ? episodeItem(vod, nextEp, uid, seriesInfoForVod(vod)) : null;
       } catch { return null; }
@@ -299,6 +299,25 @@ function seasonItem(vod, uid, series = null) {
   return withTmdbId({ ...baseItem(vod), Id: id, Name: '第 ' + season + ' 季', Type: 'Season', MediaType: 'Video', IsFolder: true,
     IndexNumber: season, ParentId: seriesId, SeriesId: seriesId,
     SeriesName: seriesName, ChildCount: epCount(vod), UserData: ud(id, uid) }, vod);
+}
+async function episodesWithAirNumbers(vod) {
+  /* 综艺日期标签 → TMDB 集号：标签带播出日期、且该季播出日期唯一对应一集时，
+     用 TMDB 集号覆盖顺序号；其余保持原样；任何一步失败都静默回落到原列表。
+     集的 Id 仍按播放列表顺序编（czzy-ep-{vodId}-{index}），只改 Rex 看到的集号，
+     不影响播放与“下一集”（那两处都按 index 取）。 */
+  const eps = episodesOf(vod);
+  try {
+    const mapped = tmdbMap.get(Number(vod.vod_id));
+    if (!mapped || mapped.mediaType !== 'tv' || !mapped.tmdbId) return eps;
+    if (!eps.some(ep => tmdbDateOfLabel(ep.label))) return eps;
+    const map = await tmdbSeasonAirMap(Number(mapped.tmdbId), tmdbSeasonFor(vod));
+    return eps.map(ep => {
+      const date = tmdbDateOfLabel(ep.label);
+      if (!date) return ep;
+      const n = map.get(date);
+      return Number.isFinite(n) && n > 0 ? { ...ep, number: n } : ep;
+    });
+  } catch { return eps; }
 }
 function episodeItem(vod, ep, uid, series = null) {
   const id = 'czzy-ep-' + vod.vod_id + '-' + ep.index;

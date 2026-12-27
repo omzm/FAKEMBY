@@ -18,7 +18,7 @@ async function handleItems(url, uid) {
   if ((m = /^czzy-season-(\d+)$/.exec(parentId)) || ((m = /^czzy-vod-(\d+)$/.exec(parentId)) && types.includes('Episode'))) {
     const vod = await vodDetailById(m[1]);
     const series = seriesInfoForVod(vod);
-    const eps = episodesOf(vod).map(ep => episodeItem(vod, ep, uid, series));
+    const eps = (await episodesWithAirNumbers(vod)).map(ep => episodeItem(vod, ep, uid, series));
     return queryResult(eps.slice(start, start + limit), eps.length, start);
   }
   if ((m = /^czzy-vod-(\d+)$/.exec(parentId))) {
@@ -92,7 +92,7 @@ async function itemById(id, uid, maxAgeMin) {
   }
   if ((m = /^czzy-ep-(\d+)-(\d+)$/.exec(id))) {
     const vod = await vodDetailById(m[1], false, maxAgeMin);
-    const ep = episodesOf(vod)[Number(m[2])];
+    const ep = (await episodesWithAirNumbers(vod))[Number(m[2])];
     if (!ep) throw Object.assign(new Error('not found'), { status: 404 });
     return episodeItem(vod, ep, uid, seriesInfoForVod(vod));
   }
