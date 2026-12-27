@@ -72,17 +72,19 @@ function tmdbCard(t){
     '<div class="tmdb-results" id="tmdbResults"></div>'+
     '<p class="hint">匹配有误时点「指定 ID」修正。</p></section>');
 }
+function qualityNums(q){
+  q=q||{};var minW=Number(q.minWidth||1920);
+  return '<div class="nums"><div><span>已探测</span><b>'+fmt(q.probed||0)+'</b></div><div><span>已屏蔽</span><b>'+fmt(q.blocked||0)+'</b></div><div><span>阈值</span><b>'+fmt(minW)+'px</b></div></div>';
+}
 function qualityCard(q){
   q=q||{};var running=!!q.running,done=!!q.done,started=!!q.started;
   var minW=Number(q.minWidth||1920);
   var tag=running?'探测中':(done?'已探完':(started?'已中断':'未开始'));
   var tagCls=running?'warn':(done?'ok':(started?'warn':''));
-  var detail=running?('已处理 '+fmt(q.processed||0)+(q.current?' · 正在：'+esc(q.current):'')):(done?'全库已探测一遍':(started?'上次中断，下次继续':'从新入库倒序开始'));
   return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>画质屏蔽</h2><p class="card-sub">探测真实分辨率，等效宽度低于阈值的条目不进入播放器列表（宽银幕片按高度折算，不误杀）</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
-  '<div class="tmdb-meter"><div class="tmdb-meter-head"><span>已探测 <b>'+fmt(q.probed||0)+'</b> 条 · 已屏蔽 <b>'+fmt(q.blocked||0)+'</b> 条</span><span>阈值 '+fmt(minW)+'px</span></div></div>'+
-  '<div class="tmdb-state"><span>'+detail+'</span><span></span></div>'+
-  '<div class="tmdb-actions"><button class="btn" type="button" onclick="startQualityProbe()" '+(running?'disabled':'')+'>'+(running?'探测中…':(done?'重新探测':(started?'继续探测':'开始探测')))+'</button><button class="ghost" type="button" onclick="stopQualityProbe()" '+(running?'':'disabled')+'>停止探测</button><button class="ghost" type="button" onclick="toggleQualityBlocked()">'+(qualityBlockedShown?'收起已屏蔽':'查看已屏蔽')+'（'+fmt(q.blocked||0)+'）</button><button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
-  '<form class="setting-row" onsubmit="saveQualityMinWidth(event)"><label class="field"><span>屏蔽阈值（等效宽度 px，720p 及以下都屏蔽填 1920）</span><input id="qualityMinWidth" type="number" min="0" max="3840" step="1" value="'+minW+'"></label><button class="btn" type="submit">保存阈值</button></form>'+
+  (running&&q.current?'<p class="hint">正在探测：'+esc(q.current)+'</p>':'')+
+  '<div class="tmdb-actions"><button class="btn" type="button" onclick="startQualityProbe()" '+(running?'disabled':'')+'>'+(running?'探测中…':(done?'重新探测':(started?'继续探测':'开始探测')))+'</button><button class="ghost" type="button" onclick="stopQualityProbe()" '+(running?'':'disabled')+'>停止探测</button><button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
+  '<form class="setting-row" onsubmit="saveQualityMinWidth(event)"><label class="field"><span>屏蔽阈值（等效宽度 px，720p 及以下屏蔽）</span><input id="qualityMinWidth" type="number" min="0" max="3840" step="1" value="'+minW+'"></label><button class="btn" type="submit">保存阈值</button></form>'+
   '<p class="hint">只对已探测的条目生效；未探测的暂时保留，后台探测会逐步覆盖全库。改阈值立即生效，不用重启。</p></section>';
 }
 async function startQualityProbe(){try{await api('/panel/api/quality/start',{method:'POST',body:JSON.stringify({})});await main();toast('画质探测已启动','ok');}catch(ex){toast(ex.message,'err');}}
@@ -124,6 +126,7 @@ async function loadQualityBlocked(more){
   }catch(e){if(seq===qualityBlockedSeq)box.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
 }
 function renderQualityBlocked(){
+  var card=document.getElementById('qualityBlockedCard');if(card)card.classList.toggle('collapsed',!qualityBlockedShown);
   var box=document.getElementById('qualityBlockedBox');if(!box)return;
   if(!qualityBlockedShown){box.innerHTML='';return;}
   var rows=qualityBlockedList.map(function(it){
@@ -386,7 +389,7 @@ async function main(){
     card('媒体库','上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量','<span class="tag '+syncCls+'">'+syncTag+'</span>',
       '<div class="lib-list"><div class="lib-row lib-head"><span>名称</span><span class="lib-count">条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>'))+
   view('today',todayTitle(),'<div class="today-search"><input id="todaySearchInput" type="search" enterkeyhint="search" autocomplete="off" placeholder="搜索本地已匹配的影视…" value="'+esc(todaySearch)+'" oninput="onTodaySearchInput(this.value)"></div><div id="todayBox"><div class="empty">加载中…</div></div><button class="ball" id="todayBall" type="button" onclick="switchToday()" title="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'" aria-label="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'">'+ICO.sync+'<span>'+(todayMatched?'入库':'匹配')+'</span></button>')+
-  view('quality','画质',qualityCard(st.quality)+'<div class="quality-search"><input id="qualityBlockedSearchInput" type="search" enterkeyhint="search" autocomplete="off" placeholder="搜索已屏蔽的影视…" value="'+esc(qualityBlockedSearch)+'" oninput="onQualityBlockedSearchInput(this.value)"></div><div id="qualityBlockedBox"></div>')+
+  view('quality','画质',qualityNums(st.quality)+qualityCard(st.quality)+'<div class="card'+(qualityBlockedShown?'':' collapsed')+'" id="qualityBlockedCard"><div class="card-head"><div class="card-title"><h2>已屏蔽列表</h2></div><button class="ghost sm" type="button" onclick="toggleQualityBlocked()">'+(qualityBlockedShown?'收起':'查看')+'已屏蔽（'+fmt((st.quality||{}).blocked||0)+'）</button></div><div class="quality-search"><input id="qualityBlockedSearchInput" type="search" enterkeyhint="search" autocomplete="off" placeholder="搜索已屏蔽的影视…" value="'+esc(qualityBlockedSearch)+'" oninput="onQualityBlockedSearchInput(this.value)"></div><div id="qualityBlockedBox"></div></div>')+
   view('tmdb','匹配',tmdbCard(st.tmdb))+
   view('users','账号',
     card('播放账号','在播放器里用这些账号登录','<span class="tag">'+(st.users||[]).length+' 个</span>',users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有账号</div>')+
@@ -544,7 +547,7 @@ function showTab(){
     var qb=document.getElementById('qualityBlockedBox');
     if(qb){
       if(!qualityBlockedShown&&!qualityBlockedAutoDone){qualityBlockedAutoDone=true;qualityBlockedShown=true;loadQualityBlocked(false);syncQualityToggleBtn();}
-      else if(qualityBlockedShown)renderQualityBlocked();
+      else renderQualityBlocked();
     }
   }
 }

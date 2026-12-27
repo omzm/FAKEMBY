@@ -36,6 +36,13 @@ input{height:38px;width:100%;padding:0 11px;border:1px solid var(--line);border-
 .icon-btn,.link-btn{background:none;border:0;color:var(--dim)}
 .form-msg,.err{font-size:12px;margin-top:6px;color:var(--dim)}.err,.form-msg.err{color:var(--err)}.form-msg.ok{color:var(--ok)}
 .user-list{margin-top:10px}.user-row,.device-row,.tmdb-result{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--line);flex-wrap:wrap}
+.tmdb-result-main{flex:1;min-width:0;overflow-wrap:break-word}
+.tmdb-result-name a{color:inherit;text-decoration:none}
+.tmdb-result-name a:hover{text-decoration:underline}
+.tmdb-result-meta{word-break:keep-all}
+.field>span:first-child{word-break:keep-all}
+.hint a{color:inherit;text-decoration:underline}
+#qualityBlockedCard.collapsed .quality-search,#qualityBlockedCard.collapsed #qualityBlockedBox{display:none}
 .user-main{display:flex;gap:10px;align-items:center}.avatar{width:32px;height:32px;display:grid;place-items:center;border-radius:99px;background:var(--tint);color:var(--acc);font-weight:700}
 .user-actions,.device-actions,.tmdb-result-actions,.upd-actions,.tmdb-actions,.modal-actions{display:flex;gap:8px;flex-wrap:wrap}.upd-actions,.tmdb-actions{margin-top:12px}.modal-actions{justify-content:flex-end;margin-top:16px}
 .empty{padding:20px;text-align:center;color:var(--dim)}
