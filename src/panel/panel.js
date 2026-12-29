@@ -80,11 +80,11 @@ function qualityCard(q){
   var tagCls=running?'warn':(done?'ok':(started?'warn':''));
   return '<section class="card"><div class="card-head"><div class="card-title"><div><h2>画质屏蔽</h2><p class="card-sub">探测真实分辨率，等效宽度低于阈值的条目不进入播放器列表（宽银幕片按高度折算，不误杀）</p></div></div><span class="tag '+tagCls+'">'+tag+'</span></div>'+
   (running&&q.current?'<p class="hint">正在探测：'+esc(q.current)+'</p>':'')+
-  '<div class="tmdb-actions"><button class="btn" type="button" onclick="startQualityProbe()" '+(running?'disabled':'')+'>'+(running?'探测中…':(done?'重新探测':(started?'继续探测':'开始探测')))+'</button><button class="ghost" type="button" onclick="stopQualityProbe()" '+(running?'':'disabled')+'>停止探测</button><button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
+  '<div class="tmdb-actions"><button class="btn" type="button" onclick="startQualityProbe('+(done?'true':'false')+')" '+(running?'disabled':'')+'>'+(running?'探测中…':(done?'重新探测':(started?'继续探测':'开始探测')))+'</button><button class="ghost" type="button" onclick="stopQualityProbe()" '+(running?'':'disabled')+'>停止探测</button><button class="ghost" type="button" onclick="main()">刷新状态</button></div>'+
   '<form class="setting-row" onsubmit="saveQualityMinWidth(event)"><label class="field"><span>屏蔽阈值（等效宽度 px，720p 及以下屏蔽）</span><input id="qualityMinWidth" type="number" min="0" max="3840" step="1" value="'+minW+'"></label><button class="btn" type="submit">保存阈值</button></form>'+
   '<p class="hint">只对已探测的条目生效；未探测的暂时保留，后台探测会逐步覆盖全库。改阈值立即生效，不用重启。</p></section>';
 }
-async function startQualityProbe(){try{await api('/panel/api/quality/start',{method:'POST',body:JSON.stringify({})});await main();toast('画质探测已启动','ok');}catch(ex){toast(ex.message,'err');}}
+async function startQualityProbe(reset){try{await api('/panel/api/quality/start',{method:'POST',body:JSON.stringify({reset:!!reset})});await main();toast('画质探测已启动','ok');}catch(ex){toast(ex.message,'err');}}
 async function stopQualityProbe(){try{await api('/panel/api/quality/stop',{method:'POST'});toast('已请求停止画质探测','ok');await main();}catch(ex){toast(ex.message,'err');}}
 async function saveQualityMinWidth(e){e.preventDefault();var v=document.getElementById('qualityMinWidth');try{await api('/panel/api/quality/min-width',{method:'POST',body:JSON.stringify({width:Number(v.value)||0})});await main();toast('阈值已保存','ok');}catch(ex){toast(ex.message,'err');}}
 var qualityBlockedShown=false,qualityBlockedList=[],qualityBlockedTotal=0,qualityBlockedSeq=0,qualityBlockedAutoDone=false,detailSeq=0;
