@@ -1529,6 +1529,14 @@ async function windowOf(fields, start, limit) {
 
 /* ---------------- incremental sync ---------------- */
 const syncState = { running: false, startedAt: null, lastFinishedAt: null, lastStats: null, timer: null };
+/* detail_cache 只留最近 1 天：起播缓存的有效期本来就只有 60 分钟（DETAIL_CACHE_MIN），
+   7 天的留存只给源站抖动时的旧缓存兜底；1.0.25 由 7 天改成 1 天，
+   库从 615MB 瘦下来（detail_cache 曾占 410MB）。 */
+const DETAIL_CACHE_KEEP_MS = 1 * 86400000;
+function pruneDetailCache(nowMs) {
+  if (!db) return 0;
+  return db.prepare('DELETE FROM detail_cache WHERE fetched_at<?').run(nowMs - DETAIL_CACHE_KEEP_MS).changes;
+}
 /* 今日统计（服务器本地日期，即北京时间当天）：
    今日新增 = 当天同步新入库的条目数；今日同步 = 当天同步新增+更新的条目数。
    按日累计写进 meta（sync_day_YYYY-MM-DD），重启不丢；全量同步的 first_seen 走源站
@@ -1773,7 +1781,7 @@ async function runSync(reason) {
   } finally {
     syncState.running = false; scheduleTmdbIncremental();
     try {
-      db.prepare('DELETE FROM detail_cache WHERE fetched_at<?').run(Date.now() - 7 * 86400000);
+      pruneDetailCache(Date.now());
       db.prepare('DELETE FROM sessions WHERE expires_at<=?').run(Date.now());
     } catch (e) { console.error('[db] 清理过期数据失败:', e.message); }
   }
