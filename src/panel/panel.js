@@ -104,6 +104,15 @@ async function unblockTodayItem(vodId,btn){
     toast('已取消屏蔽，播放器列表里会重新出现','ok');
   }catch(e){if(btn)btn.disabled=false;toast(e.message,'err');}
 }
+/* 详情弹窗里的「取消屏蔽」：与今日入库卡片上的按钮同接口，成功后重开弹窗刷新。 */
+async function unblockDetailItem(vodId,btn){
+  if(btn)btn.disabled=true;
+  try{
+    await api('/panel/api/quality/unblock',{method:'POST',body:JSON.stringify({vodId:Number(vodId)})});
+    toast('已取消屏蔽，播放器列表里会重新出现','ok');
+    openItemDetail(vodId);
+  }catch(e){if(btn)btn.disabled=false;toast(e.message,'err');}
+}
 function renderTmdbResults(items){
   var box=document.getElementById('tmdbResults');if(!box)return;
   items=items||[];
@@ -456,12 +465,15 @@ function detailHtml(d){
   row('集数',d.total?('共 '+d.total+' 集'):'');
   row('状态',d.serial?(d.isend?'已完结':'连载中'):'');
   if(d.tmdb)row('TMDB',d.tmdb.title+(d.tmdb.year?' ('+d.tmdb.year+')':''));
+  if(d.quality)row('画质',d.quality.width+'×'+d.quality.height+(d.quality.blocked?' · 已屏蔽':' · 未屏蔽'));
+  else row('画质','未探测');
   row('入库时间',d.addedAt?new Date(d.addedAt).toLocaleString('zh-CN',{hour12:false}):'');
   var sub=d.sub?'<p class="detail-sub">'+esc(d.sub)+'</p>':'';
   var rem=d.remarks?'<p class="detail-rem">'+esc(d.remarks)+'</p>':'';
+  var qbtn=(d.quality&&d.quality.blocked)?'<div class="detail-quality"><span class="tag warn">已屏蔽</span><button class="ghost sm" type="button" onclick="event.stopPropagation();unblockDetailItem('+Number(d.vodId)+',this)">取消屏蔽</button></div>':'';
   return '<div class="detail-top"><div class="detail-poster">'+(d.poster?'<img src="/panel/api/poster/'+Number(d.vodId)+'" alt="" onerror="this.remove()">':'')+'<span>'+esc(d.name)+'</span></div>'+
     '<div class="detail-head"><h3 id="detailTitle">'+esc(d.name)+'</h3>'+(d.en?'<p class="detail-en">'+esc(d.en)+'</p>':'')+sub+rem+'</div></div>'+
-    (rows.length?'<div class="detail-meta">'+rows.join('')+'</div>':'');
+    (rows.length?'<div class="detail-meta">'+rows.join('')+'</div>':'')+qbtn;
 }
 async function openItemDetail(vodId){
   var mask=document.getElementById('detailMask');if(!mask)return;

@@ -159,6 +159,7 @@ async function handlePanel(req, res, path, method) {
       addedAt: Number(vod._first_seen_at) || 0,
       tmdb: match ? { tmdbId: match.tmdbId, mediaType: match.mediaType, season: match.season,
         title: match.title || '', year: match.year || 0 } : null,
+      quality: qualityInfoFor(Number(m[1])),
       poster: !!TMDB_KEY,
     });
   }

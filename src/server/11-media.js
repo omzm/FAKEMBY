@@ -51,6 +51,17 @@ function qualityGet(vodId) {
   if (!db) return null;
   return db.prepare('SELECT vod_id, width, height, eff_width, probed_at, keep FROM quality WHERE vod_id=?').get(Number(vodId)) || null;
 }
+/* 详情弹窗用的单条画质信息：没探测过返回 null；blocked 与过滤/统计同口径
+   （开关开 && 阈值>0 && width>0 && eff_width<阈值 && keep=0）。 */
+function qualityInfoFor(vodId) {
+  const q = qualityGet(vodId);
+  if (!q) return null;
+  const minW = qualityMinWidth();
+  const blocked = qualityBlockEnabled() && minW > 0 && Number(q.width) > 0
+    && Number(q.eff_width) < minW && Number(q.keep) === 0;
+  return { probed: true, width: Number(q.width) || 0, height: Number(q.height) || 0,
+    effWidth: Number(q.eff_width) || 0, keep: Number(q.keep) || 0, blocked: blocked ? 1 : 0 };
+}
 /* 手动把一条已屏蔽的放出来：keep=1 后过滤与统计都不再把它当屏蔽；行还在表里，
    探测器跳过已探测的行，所以不会被重新屏蔽；以后某组源探到更高分辨率也会自然恢复。 */
 function qualityUnblock(vodId) {
