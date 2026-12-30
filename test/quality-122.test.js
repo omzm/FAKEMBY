@@ -119,7 +119,7 @@ test('画质 tab 与已屏蔽列表已从面板删除，画质段并入匹配页
   assert.ok(panelSrc.includes("view('tmdb','匹配',tmdbCard(st.tmdb)+qualityNums(st.quality)+qualityCard(st.quality))"), '匹配页应含画质段');
 });
 
-/* ---- 面板：今日入库卡片上的放出来 ---- */
+/* ---- 面板：今日入库卡片上的取消屏蔽 ---- */
 const fakeBox = { innerHTML: '', classList: { add() {}, remove() {}, toggle() {} } };
 const todayCtx = {
   document: { getElementById: () => fakeBox },
@@ -129,7 +129,7 @@ const todayCtx = {
 vm.createContext(todayCtx);
 vm.runInContext(['esc', 'fmt', 'renderToday'].map(n => extractFn(panelSrc, n)).join('\n'), todayCtx);
 
-test('被屏蔽的卡片有「已屏蔽」标记与放出来按钮，未屏蔽的没有', () => {
+test('被屏蔽的卡片有「已屏蔽」标记与取消屏蔽按钮，未屏蔽的没有', () => {
   const d = { total: 2, libraries: [], keySet: true, items: [
     { vodId: 111, name: '被屏蔽的片', year: 2024, remarks: '', addedAt: Date.now(), blocked: 1 },
     { vodId: 222, name: '正常的片', year: 2024, remarks: '', addedAt: Date.now(), blocked: 0 },
@@ -137,8 +137,8 @@ test('被屏蔽的卡片有「已屏蔽」标记与放出来按钮，未屏蔽�
   todayCtx.renderToday(d, false);
   const html = fakeBox.innerHTML;
   assert.ok(html.includes('已屏蔽'), '被屏蔽卡片应有标记');
-  assert.ok(html.includes('unblockTodayItem(111,'), '被屏蔽卡片应有放出来按钮');
-  assert.ok(!html.includes('unblockTodayItem(222,'), '未屏蔽卡片不应有放出来按钮');
-  assert.equal(html.split('放出来').length - 1, 1, '放出来按钮应恰好一个');
+  assert.ok(html.includes('unblockTodayItem(111,'), '被屏蔽卡片应有取消屏蔽按钮');
+  assert.ok(!html.includes('unblockTodayItem(222,'), '未屏蔽卡片不应有取消屏蔽按钮');
+  assert.equal(html.split('取消屏蔽').length - 1, 1, '取消屏蔽按钮应恰好一个');
   assert.ok(html.includes('event.stopPropagation()'), '点放出来不应触发卡片详情');
 });

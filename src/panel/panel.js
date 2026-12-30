@@ -92,7 +92,7 @@ async function toggleQuality(checked){
   catch(ex){toast(ex.message,'err');await main();}
 }
 var detailSeq=0;
-/* 今日入库卡片上的「放出来」：把一条被画质屏蔽的条目解开，当场从卡片上拿掉标记。 */
+/* 今日入库卡片上的「取消屏蔽」：把一条被画质屏蔽的条目解开，当场从卡片上拿掉标记。 */
 async function unblockTodayItem(vodId,btn){
   if(btn)btn.disabled=true;
   try{
@@ -101,7 +101,7 @@ async function unblockTodayItem(vodId,btn){
     todayCache={};
     var fig=document.querySelector('.poster[data-vod="'+Number(vodId)+'"]');
     if(fig){var row=fig.querySelector('.qblocked');if(row)row.remove();}
-    toast('已放出来，播放器列表里会重新出现','ok');
+    toast('已取消屏蔽，播放器列表里会重新出现','ok');
   }catch(e){if(btn)btn.disabled=false;toast(e.message,'err');}
 }
 function renderTmdbResults(items){
@@ -344,7 +344,7 @@ async function main(){
     '<section class="card addr"><div><span class="card-sub">播放器里添加的服务器地址</span><code>'+esc(addr)+'</code></div><button class="ghost" type="button" onclick="copyAddr()">复制</button></section>'+
     card('媒体库','上次同步 '+last+' · 每 '+fmt(st.sync.intervalMin)+' 分钟增量','<span class="tag '+syncCls+'">'+syncTag+'</span>',
       '<div class="lib-list"><div class="lib-row lib-head"><span>名称</span><span class="lib-count">条数</span><span>状态</span><span class="lib-watermark">水位线</span></div>'+libRows+'</div><p class="form-msg err" id="syncMsg">'+(syncErr?'上次同步失败：'+esc(syncErr):'')+'</p>'))+
-  view('today',todayTitle(),'<div class="today-search"><input id="todaySearchInput" type="search" enterkeyhint="search" autocomplete="off" placeholder="搜索本地已匹配的影视…" value="'+esc(todaySearch)+'" oninput="onTodaySearchInput(this.value)"></div><div id="todayBox"><div class="empty">加载中…</div></div><button class="ball" id="todayBall" type="button" onclick="switchToday()" title="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'" aria-label="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'">'+ICO.sync+'<span>'+(todayMatched?'入库':'匹配')+'</span></button>')+
+  view('today',todayTitle(),'<div class="today-search"><input id="todaySearchInput" type="search" enterkeyhint="search" autocomplete="off" placeholder="搜索本地库…" value="'+esc(todaySearch)+'" oninput="onTodaySearchInput(this.value)"></div><div id="todayBox"><div class="empty">加载中…</div></div><button class="ball" id="todayBall" type="button" onclick="switchToday()" title="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'" aria-label="切换到'+(todayMatched?'今日入库':'今日匹配入库')+'">'+ICO.sync+'<span>'+(todayMatched?'入库':'匹配')+'</span></button>')+
   view('tmdb','匹配',tmdbCard(st.tmdb)+qualityNums(st.quality)+qualityCard(st.quality))+
   view('users','账号',
     card('播放账号','在播放器里用这些账号登录','<span class="tag">'+(st.users||[]).length+' 个</span>',users?'<div class="user-list">'+users+'</div>':'<div class="empty">还没有账号</div>')+
@@ -389,7 +389,7 @@ async function loadTodaySearch(more){
   var seq=++todaySeq;
   if(!more)box.classList.add('switching');
   try{
-    var d=await api('/panel/api/matched/search?q='+encodeURIComponent(todaySearch)+'&type='+todayType+'&start='+(more?todayList.length:0));
+    var d=await api('/panel/api/matched/search?q='+encodeURIComponent(todaySearch)+'&type='+todayType+'&matched='+(todayMatched?1:0)+'&start='+(more?todayList.length:0));
     if(seq!==todaySeq)return;
     renderToday(d,more);
   }catch(e){box.classList.remove('switching');if(seq===todaySeq)box.innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>';}
@@ -399,6 +399,7 @@ function switchToday(){
   todayMatched=!todayMatched;todayType=0;todayList=[];
   var next=todayMatched?'今日入库':'今日匹配入库';
   document.querySelector('[data-view="today"] h1').textContent=todayTitle();
+  var inp=document.getElementById('todaySearchInput');if(inp)inp.placeholder=todayMatched?'搜索本地已匹配的影视…':'搜索本地库…';
   var ball=document.getElementById('todayBall');ball.querySelector('span').textContent=todayMatched?'入库':'匹配';ball.setAttribute('aria-label','切换到'+next);ball.title='切换到'+next;
   document.getElementById('todayBox').innerHTML='<div class="empty">加载中…</div>';
   window.scrollTo(0,0);loadTodayOrSearch();
@@ -413,13 +414,13 @@ function renderToday(d,more){
   var cards=todayList.map(function(it){
     var t=new Date(it.addedAt),p=function(n){return String(n).padStart(2,'0');};
     return '<figure class="poster" data-vod="'+Number(it.vodId)+'" role="button" tabindex="0" aria-label="查看 '+esc(it.name)+'"><div><span>'+esc(it.name)+'</span>'+(d.keySet?'<img loading="lazy" alt="" src="/panel/api/poster/'+Number(it.vodId)+'" onerror="this.remove()">':'')+'</div>'+
-      '<figcaption><b title="'+esc(it.name)+'">'+esc(it.name)+'</b><small>'+'<em style="font-style:normal">'+(it.year?esc(it.year)+' · ':'')+'</em>'+esc(it.remarks||'')+'<em style="font-style:normal"> · '+p(t.getHours())+':'+p(t.getMinutes())+'</em></small>'+(it.blocked?'<span class="qblocked"><span class="tag warn">已屏蔽</span><button class="ghost sm" type="button" onclick="event.stopPropagation();unblockTodayItem('+Number(it.vodId)+',this)">放出来</button></span>':'')+'</figcaption></figure>';
+      '<figcaption><b title="'+esc(it.name)+'">'+esc(it.name)+'</b><small>'+'<em style="font-style:normal">'+(it.year?esc(it.year)+' · ':'')+'</em>'+esc(it.remarks||'')+'<em style="font-style:normal"> · '+p(t.getHours())+':'+p(t.getMinutes())+'</em></small>'+(it.blocked?'<span class="qblocked"><span class="tag warn">已屏蔽</span><button class="ghost sm" type="button" onclick="event.stopPropagation();unblockTodayItem('+Number(it.vodId)+',this)">取消屏蔽</button></span>':'')+'</figcaption></figure>';
   }).join('');
   var cls=d.total===1?' solo':(d.total===2?' few':'');
   box.innerHTML=(d.keySet?'':'<p class="hint">还没有配置 TMDB API Key，到<a href="#tmdb">匹配</a>页填写后即可显示海报。</p>')+
-    (todaySearch?'<p class="hint">搜索「'+esc(todaySearch)+'」找到 '+fmt(d.total)+' 条已匹配 · <a href="javascript:void(0)" onclick="clearTodaySearch()">清除搜索</a></p>':'')+
+    (todaySearch?'<p class="hint">搜索「'+esc(todaySearch)+'」找到 '+fmt(d.total)+' 条'+(todayMatched?'已匹配的':'')+' · <a href="javascript:void(0)" onclick="clearTodaySearch()">清除搜索</a></p>':'')+
     '<div class="chips">'+chips+'</div>'+
-    (cards?'<div class="posters'+cls+'">'+cards+'</div>':'<div class="empty">'+(todaySearch?'没有找到已匹配的「'+esc(todaySearch)+'」':(todayMatched?'今天还没有匹配到的影视':'今天还没有新入库的影视'))+'</div>')+
+    (cards?'<div class="posters'+cls+'">'+cards+'</div>':'<div class="empty">'+(todaySearch?'没有找到'+(todayMatched?'已匹配的':'')+'「'+esc(todaySearch)+'」':(todayMatched?'今天还没有匹配到的影视':'今天还没有新入库的影视'))+'</div>')+
     (todayList.length<d.total?'<div class="more"><button type="button" class="ghost" onclick="this.disabled=true;loadTodayOrSearch(true)">加载更多</button></div>':'');
   requestAnimationFrame(function(){box.classList.remove('switching');});
 }
