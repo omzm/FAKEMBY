@@ -101,65 +101,6 @@ test('过滤谓词：只屏蔽已探测且等效宽度低于阈值的条目', ()
   db.close();
 });
 
-test('已屏蔽列表搜索：标题命中排前面，拼音也能搜，% 不当通配符', () => {
-  const { DatabaseSync } = require('node:sqlite');
-  const db = new DatabaseSync(':memory:');
-  db.exec(`CREATE TABLE items(vod_id INTEGER PRIMARY KEY, name TEXT, json TEXT, first_seen_at INTEGER);
-    CREATE TABLE quality(vod_id INTEGER PRIMARY KEY, width INTEGER NOT NULL,
-      height INTEGER NOT NULL, eff_width INTEGER NOT NULL, probed_at INTEGER NOT NULL, keep INTEGER NOT NULL DEFAULT 0);`);
-  const insItem = db.prepare('INSERT INTO items(vod_id,name,json,first_seen_at) VALUES(?,?,?,?)');
-  const insQ = db.prepare('INSERT INTO quality(vod_id,width,height,eff_width,probed_at,keep) VALUES(?,?,?,?,?,?)');
-  const j = o => JSON.stringify(o);
-  insItem.run(1, '大胸小姨子', j({ vod_id: 1, vod_name: '大胸小姨子', vod_year: '2019', vod_remarks: '伦理片', vod_en: 'daxiongxiaoyizi' }), 1);
-  insQ.run(1, 1280, 720, 1280, 100, 0);
-  insItem.run(2, '灌篮高手剧场版2', j({ vod_id: 2, vod_name: '灌篮高手剧场版2', vod_year: '1994', vod_remarks: 'HD中字' }), 1);
-  insQ.run(2, 1280, 690, 1280, 200, 0);
-  insItem.run(3, '黑煞女', j({ vod_id: 3, vod_name: '黑煞女', vod_year: '2024', vod_remarks: '' }), 1);
-  insQ.run(3, 1920, 1080, 1920, 300, 0); // 1080p，不屏蔽
-  insItem.run(4, '纯纯欲动', j({ vod_id: 4, vod_name: '纯纯欲动', vod_year: '2021', vod_remarks: '', vod_blurb: '和小姨子一起的夏天' }), 1);
-  insQ.run(4, 1080, 606, 1080, 400, 0); // 标题里没有小姨子，只有简介里有
-  insItem.run(5, '小姨子的秘密', j({ vod_id: 5, vod_name: '小姨子的秘密', vod_year: '2020', vod_remarks: '' }), 1);
-  insQ.run(5, 1280, 720, 1280, 500, 0);
-  insItem.run(6, '小姨子归来', j({ vod_id: 6, vod_name: '小姨子归来', vod_year: '2022', vod_remarks: '' }), 1);
-  insQ.run(6, 1280, 720, 1280, 600, 1); // 已放出来，不再列出
-  const panelSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server', '13-panel-api.js'), 'utf8');
-  const usersSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server', '03-users.js'), 'utf8');
-  const sourceSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server', '04-source.js'), 'utf8');
-  const cleanM = /const clean = .*;/.exec(sourceSrc);
-  assert.ok(cleanM, '找不到 clean');
-  ctx.db = db;
-  delete metaStore.quality_min_width; // 默认阈值 1920
-  vm.runInContext(cleanM[0] + '\n' +
-    ['qualityMinWidth'].map(n => extractFn(mediaSrc, n)).join('\n') + '\n' +
-    ['rowToVod'].map(n => extractFn(usersSrc, n)).join('\n') + '\n' +
-    ['qualityBlockedItems'].map(n => extractFn(panelSrc, n)).join('\n'), ctx);
-  const ids = r => r.items.map(i => i.vodId);
-  // 不搜：4 条被屏蔽，按屏蔽时间倒序
-  let r = ctx.qualityBlockedItems('', 0);
-  assert.strictEqual(r.total, 4);
-  assert.deepStrictEqual(ids(r), [5, 4, 2, 1]);
-  // 搜“小姨子”：标题命中的 5、1 在前（按屏蔽时间倒序），简介命中的 4 在后
-  r = ctx.qualityBlockedItems('小姨子', 0);
-  assert.strictEqual(r.total, 3);
-  assert.deepStrictEqual(ids(r), [5, 1, 4]);
-  // 搜拼音：vod_en 在 JSON 里
-  r = ctx.qualityBlockedItems('daxiongxiaoyizi', 0);
-  assert.strictEqual(r.total, 1);
-  assert.deepStrictEqual(ids(r), [1]);
-  // 搜不到：空
-  r = ctx.qualityBlockedItems('不存在的片', 0);
-  assert.strictEqual(r.total, 0);
-  assert.deepStrictEqual(ids(r), []);
-  // % 被转义，不当通配符
-  r = ctx.qualityBlockedItems('%', 0);
-  assert.strictEqual(r.total, 0);
-  // 翻页：从第 3 条开始
-  r = ctx.qualityBlockedItems('小姨子', 2);
-  assert.strictEqual(r.total, 3);
-  assert.deepStrictEqual(ids(r), [4]);
-  db.close();
-});
-
 test('手动放出来：keep=1 后不再屏蔽，统计也不再计入，探测器不会重新屏蔽', () => {
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(':memory:');
@@ -170,8 +111,9 @@ test('手动放出来：keep=1 后不再屏蔽，统计也不再计入，探测�
   insQ.run(4, 1080, 606, 1080, 1);
   insQ.run(1, 1920, 1080, 1920, 1);
   ctx.db = db;
-  vm.runInContext(['qualityStats', 'qualityUnblock'].map(n => extractFn(mediaSrc, n)).join('\n'), ctx);
+  vm.runInContext(['qualityBlockEnabled', 'qualityStats', 'qualityUnblock'].map(n => extractFn(mediaSrc, n)).join('\n'), ctx);
   delete metaStore.quality_min_width;
+  delete metaStore.quality_block_enabled; // 开关默认开启
   assert.deepStrictEqual({ ...ctx.qualityStats() }, { probed: 3, blocked: 2 });
   assert.strictEqual(ctx.qualityUnblock(3), true);
   assert.strictEqual(ctx.qualityUnblock(999), false);

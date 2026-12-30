@@ -36,34 +36,26 @@ function searchMatchedItems(q, type, start) {
      正片 143 应在最前，而不是按匹配时间排在一堆简介里带这四个字的条目后面。 */
   const rows = db.prepare('SELECT i.json, i.first_seen_at, m.matched_at AS at ' + from + (type ? ' AND i.type_id_1=?' : '') +
     " ORDER BY (i.name LIKE ? ESCAPE '\\' OR m.title LIKE ? ESCAPE '\\') DESC, m.matched_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?").all(...args, needle, needle, start);
-  return { total, libraries, items: rows.map(r => {
+  const items = rows.map(r => {
     const v = rowToVod(r);
     return { vodId: Number(v.vod_id), name: clean(v.vod_name), year: Number(String(v.vod_year || '').slice(0, 4)) || 0,
       remarks: clean(v.vod_remarks), addedAt: Number(r.at) };
-  }) };
+  });
+  attachBlockedFlag(items);
+  return { total, libraries, items };
 }
-function qualityBlockedItems(query, start) {
-  /* 已屏蔽列表：已探测、等效宽度低于阈值、没被手动放出来的条目，按屏蔽时间倒序，每页 60 条。
-     带 query 时搜源站标题与原始 JSON（拼音/副标题在 JSON 里，如 daxiongxiaoyizi），标题命中排前面。 */
-  if (!db) return { items: [], total: 0 };
-  const minW = qualityMinWidth();
-  if (minW <= 0) return { items: [], total: 0 };
-  const q = String(query || '').trim();
-  const needle = '%' + q.replace(/[%_\\]/g, '\\$&') + '%';
-  const cond = q ? " AND (i.name LIKE ? ESCAPE '\\' OR i.json LIKE ? ESCAPE '\\')" : '';
-  const where = 'FROM items i JOIN quality q ON q.vod_id=i.vod_id WHERE q.width > 0 AND q.eff_width < ? AND q.keep=0' + cond;
-  const wargs = q ? [minW, needle, needle] : [minW];
-  const total = Number(db.prepare('SELECT COUNT(*) c ' + where).get(...wargs).c) || 0;
-  const rows = db.prepare('SELECT i.json, i.first_seen_at, q.width, q.height, q.eff_width, q.probed_at ' + where +
-    (q ? " ORDER BY (i.name LIKE ? ESCAPE '\\') DESC, q.probed_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?"
-       : ' ORDER BY q.probed_at DESC, i.vod_id DESC LIMIT 60 OFFSET ?'))
-    .all(...wargs, ...(q ? [needle] : []), start);
-  return { total, items: rows.map(r => {
-    const v = rowToVod(r);
-    return { vodId: Number(v.vod_id), name: clean(v.vod_name), year: Number(String(v.vod_year || '').slice(0, 4)) || 0,
-      remarks: clean(v.vod_remarks), width: Number(r.width), height: Number(r.height),
-      effWidth: Number(r.eff_width), probedAt: Number(r.probed_at) };
-  }) };
+/* 给今日入库/搜索返回的条目打上 blocked 标记：当前正被画质屏蔽挡在播放器列表外的。
+   总开关关闭或阈值为 0 时一律不标记。 */
+function attachBlockedFlag(items) {
+  let set = null;
+  if (db && items.length && qualityBlockEnabled()) {
+    const minW = qualityMinWidth();
+    if (minW > 0) {
+      const rows = db.prepare('SELECT vod_id FROM quality WHERE width > 0 AND eff_width < ? AND keep=0 AND vod_id IN (' + items.map(() => '?').join(',') + ')').all(minW, ...items.map(i => Number(i.vodId)));
+      set = new Set(rows.map(r => Number(r.vod_id)));
+    }
+  }
+  items.forEach(i => { i.blocked = set && set.has(Number(i.vodId)) ? 1 : 0; });
 }
 function todayItems(type, start, matched) {
   if (!db) return { items: [], total: 0, libraries: [] };
@@ -78,11 +70,13 @@ function todayItems(type, start, matched) {
   const args = type ? [since.getTime(), type] : [since.getTime()];
   const rows = db.prepare('SELECT i.json, i.first_seen_at, ' + time + ' AS at ' + from + (type ? ' AND i.type_id_1=?' : '') +
     ' ORDER BY ' + time + ' DESC, i.vod_id DESC LIMIT 60 OFFSET ?').all(...args, start);
-  return { total, libraries, items: rows.map(r => {
+  const items = rows.map(r => {
     const v = rowToVod(r);
     return { vodId: Number(v.vod_id), name: clean(v.vod_name), year: Number(String(v.vod_year || '').slice(0, 4)) || 0,
       remarks: clean(v.vod_remarks), addedAt: Number(r.at) };
-  }) };
+  });
+  attachBlockedFlag(items);
+  return { total, libraries, items };
 }
 async function handlePanel(req, res, path, method) {
   let m;
@@ -269,9 +263,11 @@ async function handlePanel(req, res, path, method) {
     metaSet('quality_min_width', String(w));
     return send(res, 200, { ok: true, quality: qualityStatus() });
   }
-  if (path === '/panel/api/quality/blocked' && method === 'GET') {
-    const q = new URL(req.url, 'http://localhost').searchParams;
-    return send(res, 200, qualityBlockedItems(String(q.get('q') || '').trim(), Math.max(0, Number(q.get('start')) || 0)));
+  if (path === '/panel/api/quality/config' && method === 'POST') {
+    if (!db) return send(res, 503, { ErrorMessage: '数据库不可用，无法保存画质设置' });
+    const body = await readBody(req);
+    if (body.enabled !== undefined) metaSet('quality_block_enabled', body.enabled ? '1' : '0');
+    return send(res, 200, qualityStatus());
   }
   if (path === '/panel/api/quality/unblock' && method === 'POST') {
     const body = await readBody(req);

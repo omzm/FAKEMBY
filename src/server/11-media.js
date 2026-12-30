@@ -32,6 +32,10 @@ function qualityMinWidth() {
   const n = Number(v);
   return Number.isFinite(n) ? Math.max(0, Math.min(3840, Math.floor(n))) : QUALITY_MIN_WIDTH_DEFAULT;
 }
+/* 画质屏蔽总开关：默认开启；关闭后过滤与统计都不再屏蔽，探测器也不启动。 */
+function qualityBlockEnabled() {
+  return metaGet('quality_block_enabled') !== '0';
+}
 /* 只保留等效宽度最大的那次探测：同一条目多组源里有一组是 1080p 就不屏蔽。 */
 function qualityUpsert(vodId, width, height) {
   if (!db || !Number.isFinite(Number(vodId))) return;
@@ -57,7 +61,7 @@ function qualityStats() {
   if (!db) return { probed: 0, blocked: 0 };
   const minW = qualityMinWidth();
   const probed = Number(db.prepare('SELECT COUNT(*) c FROM quality').get().c) || 0;
-  const blocked = minW > 0
+  const blocked = (qualityBlockEnabled() && minW > 0)
     ? Number(db.prepare('SELECT COUNT(*) c FROM quality WHERE width > 0 AND eff_width < ? AND keep=0').get(minW).c) || 0
     : 0;
   return { probed, blocked };
@@ -175,6 +179,7 @@ let qualityProbe = { running: false, stopRequested: false, started: metaGet('qua
 function startQualityProbe(reset = false) {
   if (!db) throw Object.assign(new Error('数据库不可用'), { status: 503 });
   if (qualityProbe.running) return false;
+  if (!qualityBlockEnabled()) return false;
   if (qualityProbe.done && !reset) return false;
   if (reset) {
     qualityProbe.cursor = null; qualityProbe.done = false; qualityProbe.error = '';
@@ -239,7 +244,7 @@ async function runQualityProbe() {
 }
 function qualityStatus() {
   const s = qualityStats();
-  return { minWidth: qualityMinWidth(), probed: s.probed, blocked: s.blocked,
+  return { enabled: qualityBlockEnabled(), minWidth: qualityMinWidth(), probed: s.probed, blocked: s.blocked,
     running: qualityProbe.running, stopRequested: qualityProbe.stopRequested,
     started: qualityProbe.started, done: qualityProbe.done, cursor: !!qualityProbe.cursor,
     processed: qualityProbe.processed, low: qualityProbe.low, current: qualityProbe.current,
